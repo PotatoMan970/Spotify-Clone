@@ -42,7 +42,7 @@ export const state = {
   detailCtxKey: null,
   detailQuery: '',
   browseSeq: 0,
-  libraryUI: { filter: 'all', sort: 'recent', query: '', seq: 0, timer: null, results: null, loading: false },
+  libraryUI: { filter: 'all', sort: loadLibrarySort(), query: '', seq: 0, timer: null, results: null, loading: false },
   quick: { seq: 0, timer: null, items: [], active: -1 },
   np: {
     open: false, tab: 'lyrics', lyrics: null, lyricsSeq: 0, lyricIndex: -1,
@@ -68,6 +68,73 @@ export const state = {
     sharedActive: false, sharedPlaying: false,
   },
 };
+
+export const SORT_OPTIONS = [
+  ['listened', 'Last listened to'],
+  ['modified', 'Last modified'],
+  ['added', 'Date added'],
+  ['az', 'Alphabetical (A–Z)'],
+  ['za', 'Alphabetical (Z–A)'],
+  ['songs', 'Most songs'],
+];
+const SORT_KEYS = new Set(SORT_OPTIONS.map(([key]) => key));
+
+function loadLibrarySort() {
+  try {
+    const saved = localStorage.getItem('musify.library.sort');
+    if (saved && SORT_KEYS.has(saved)) return saved;
+  } catch { /* private browsing */ }
+  return 'listened';
+}
+
+export function saveLibrarySort(value) {
+  if (!SORT_KEYS.has(value)) return;
+  try { localStorage.setItem('musify.library.sort', value); } catch { /* ignore */ }
+}
+
+export function sortSelectHTML(id, label, current) {
+  return `<select id="${esc(id)}" class="sort-select" aria-label="${esc(label)}">${SORT_OPTIONS.map(([key, text]) => `<option value="${key}"${key === current ? ' selected' : ''}>${esc(text)}</option>`).join('')}</select>`;
+}
+
+function playlistLastPlayed(recent) {
+  const played = new Map();
+  for (const entry of Array.isArray(recent) ? recent : []) {
+    const ctx = entry && entry.context;
+    if (!ctx || !ctx.id || (ctx.type !== 'playlist' && ctx.type !== 'local')) continue;
+    const at = String(entry.playedAt || '');
+    if (at && at > (played.get(ctx.id) || '')) played.set(ctx.id, at);
+  }
+  return played;
+}
+
+export function sortPlaylists(playlists, mode = 'listened', recent = null) {
+  const copy = [...(playlists || [])];
+  const titleOf = (p) => String((p && (p.title || p.name)) || '');
+  const stampOf = (p, keys) => {
+    for (const key of keys) {
+      const value = p && p[key];
+      if (value) return String(value);
+    }
+    return '';
+  };
+  const alpha = (a, b) => titleOf(a).localeCompare(titleOf(b), undefined, { sensitivity: 'base' }) || String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+  const countOf = (p) => Number((p && (p.trackCount ?? (p.tracks ? p.tracks.length : 0))) || 0);
+  if (mode === 'az') copy.sort(alpha);
+  else if (mode === 'za') copy.sort((a, b) => alpha(b, a));
+  else if (mode === 'songs') copy.sort((a, b) => countOf(b) - countOf(a) || alpha(a, b));
+  else if (mode === 'added') copy.sort((a, b) => stampOf(b, ['createdAt', 'updatedAt']).localeCompare(stampOf(a, ['createdAt', 'updatedAt'])) || alpha(a, b));
+  else if (mode === 'modified') copy.sort((a, b) => stampOf(b, ['updatedAt', 'createdAt']).localeCompare(stampOf(a, ['updatedAt', 'createdAt'])) || alpha(a, b));
+  else {
+    const played = playlistLastPlayed(recent === null ? (state.library && state.library.recent) : recent);
+    copy.sort((a, b) => {
+      const pa = played.get(a && a.id) || '';
+      const pb = played.get(b && b.id) || '';
+      if (pa !== pb) return pa ? (pb ? pb.localeCompare(pa) : -1) : 1;
+      return stampOf(b, ['updatedAt', 'createdAt']).localeCompare(stampOf(a, ['updatedAt', 'createdAt'])) || alpha(a, b);
+    });
+  }
+  return copy;
+}
 
 let libraryChangeHandler = null;
 let playerChangeHandler = null;
@@ -422,7 +489,14 @@ export function renderSidebar() {
   const countEl = $('#side-liked-count');
   if (countEl) countEl.textContent = plural(liked.length, 'song');
   if (!els.sidebarPlaylists) return;
-  const playlists = [...(library.playlists || [])].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  const sortMode = state.libraryUI.sort;
+  const sortBox = $('#side-sort');
+  if (sortBox) {
+    const select = sortBox.querySelector('select');
+    if (!select) sortBox.innerHTML = sortSelectHTML('side-playlist-sort', 'Sort playlists', sortMode);
+    else if (select.value !== sortMode) select.value = sortMode;
+  }
+  const playlists = sortPlaylists(library.playlists, sortMode, library.recent);
   if (!playlists.length) {
     els.sidebarPlaylists.innerHTML = '<p class="side-empty">Create your first playlist. You can add any song from its menu.</p>';
     return;

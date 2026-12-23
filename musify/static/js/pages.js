@@ -8,6 +8,7 @@ import {
   isAlbumSaved, isArtistFollowed, setLibrary, refreshLikeUI, refreshSaveUI, artContents,
   skeletonCardsHTML, skeletonRowsHTML, detailSkeletonHTML, emptyStateHTML, noticeHTML,
   openMenu, openModal, closeModal, openConfirm, navigate, saveRecentSearch, contexts,
+  sortPlaylists, sortSelectHTML,
 } from './core.js';
 import { playQueue, addToQueue, startRadio, updateCurrentRows } from './player.js';
 
@@ -778,11 +779,7 @@ function libraryShellHTML() {
       <div class="filter-row" id="library-filters" role="tablist" aria-label="Library filters">${filters.map(([key, label]) => `<button class="filter-pill${key === ui.filter ? ' active' : ''}" type="button" data-action="library-filter" data-filter="${key}" role="tab" aria-selected="${key === ui.filter}">${label}</button>`).join('')}</div>
       <div class="lib-tools-right">
         <div class="inline-search">${icon('search')}<input id="library-search" type="search" value="${esc(ui.query)}" placeholder="Search library" autocomplete="off" aria-label="Search your library"></div>
-        <select id="library-sort" class="sort-select" aria-label="Sort library">
-          <option value="recent"${ui.sort === 'recent' ? ' selected' : ''}>Recently played</option>
-          <option value="added"${ui.sort === 'added' ? ' selected' : ''}>Recently added</option>
-          <option value="az"${ui.sort === 'az' ? ' selected' : ''}>Alphabetical</option>
-        </select>
+        ${sortSelectHTML('library-sort', 'Sort library', ui.sort)}
       </div>
     </div>
     <div id="library-results" class="library-results"></div>
@@ -827,14 +824,6 @@ function libraryRowHTML(type, item, { pinned = false } = {}) {
   </div>`;
 }
 
-function sortLibrary(items, mode, dateKey) {
-  const copy = [...items];
-  if (mode === 'az') copy.sort((a, b) => String(a.title || a.name || '').localeCompare(String(b.title || b.name || '')));
-  else if (mode === 'added' && dateKey) copy.sort((a, b) => String(b[dateKey] || '').localeCompare(String(a[dateKey] || '')));
-  else if (mode === 'recent' && dateKey) copy.sort((a, b) => String(b[dateKey] || '').localeCompare(String(a[dateKey] || '')));
-  return copy;
-}
-
 function libraryResultsHTML(source, isSearch) {
   const ui = state.libraryUI;
   const filter = ui.filter;
@@ -844,9 +833,14 @@ function libraryResultsHTML(source, isSearch) {
   let albums = [...(source.albums || [])];
   let artists = [...(source.artists || [])];
   if (!isSearch) {
-    playlists = sortLibrary(playlists, ui.sort, ui.sort === 'added' ? 'createdAt' : 'updatedAt');
-    albums = sortLibrary(albums, ui.sort === 'az' ? 'az' : 'recent', null);
-    artists = sortLibrary(artists, ui.sort === 'az' ? 'az' : 'recent', null);
+    const mode = ui.sort || 'listened';
+    playlists = sortPlaylists(playlists, mode, state.library ? state.library.recent : []);
+    if (mode === 'az' || mode === 'za') {
+      const alpha = (a, b) => String(a.title || a.name || '').localeCompare(String(b.title || b.name || ''), undefined, { sensitivity: 'base' });
+      const sorter = mode === 'az' ? alpha : (a, b) => alpha(b, a);
+      albums = [...albums].sort(sorter);
+      artists = [...artists].sort(sorter);
+    }
   }
   let html = '';
   const showLiked = filter === 'all' || filter === 'liked';
@@ -894,6 +888,8 @@ export async function renderLibraryResults() {
     button.classList.toggle('active', button.dataset.filter === ui.filter);
     button.setAttribute('aria-selected', String(button.dataset.filter === ui.filter));
   });
+  const sortSelect = $('#library-sort');
+  if (sortSelect && sortSelect.value !== ui.sort) sortSelect.value = ui.sort;
   const query = ui.query.trim();
   const seq = ++ui.seq;
   if (!query) {

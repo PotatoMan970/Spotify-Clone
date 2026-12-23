@@ -7,6 +7,7 @@ import {
   onLibraryChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
   rememberItem, artContents, subtitleFor, typeLabel, hrefFor, navigate, saveRecentSearch,
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
+  renderSidebar, saveLibrarySort,
 } from './core.js';
 import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
@@ -793,8 +794,14 @@ function bindEvents() {
     if (target.classList.contains('js-seek')) {
       if (!target.disabled) finishSeek(target);
       else state.seeking = false;
-    } else if (target.id === 'library-sort') {
+    } else if (target.id === 'library-sort' || target.id === 'side-playlist-sort') {
       state.libraryUI.sort = target.value;
+      saveLibrarySort(target.value);
+      const sideSelect = $('#side-playlist-sort');
+      if (sideSelect) sideSelect.value = target.value;
+      const librarySelect = $('#library-sort');
+      if (librarySelect) librarySelect.value = target.value;
+      renderSidebar();
       if (state.route.name === 'library') renderLibraryResults();
     }
   });
