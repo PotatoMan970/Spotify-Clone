@@ -2,7 +2,7 @@
 
 import {
   $$, els, state, icon, esc, fmtTime, plural, artContents, toast, navigate,
-  apiFetch, jamApiFetch,
+  apiFetch, jamApiFetch, openConfirm, closeModal,
 } from './core.js';
 import { applyJamPlayback, capturePlayerSnapshot, restorePlayer, renderNpTab, expectedJamPosition } from './player.js';
 
@@ -47,6 +47,12 @@ function normalizeCode(value) {
   return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
 }
 
+function jamExitNotice(message) {
+  if (/not found/i.test(message)) return 'The jam ended.';
+  if (/not in this jam|token is required/i.test(message)) return 'You were removed from the jam.';
+  return '';
+}
+
 function stopJamPolling() {
   if (state.jam.pollTimer) clearTimeout(state.jam.pollTimer);
   state.jam.pollTimer = null;
@@ -73,9 +79,8 @@ async function pollJamOnce() {
     applyJamPlayback(jam);
   } catch (error) {
     const message = String((error && error.message) || '');
-    if (/not found|not in this jam|token is required/i.test(message)) {
-      if (state.jam.active) finishJamExit('The jam ended.');
-    }
+    const notice = jamExitNotice(message);
+    if (notice && state.jam.active) finishJamExit(notice);
   } finally {
     state.jam.polling = false;
   }
@@ -197,6 +202,34 @@ export async function endJam() {
   finishJamExit('Jam ended.');
 }
 
+export async function kickJamMember(memberId) {
+  if (!state.jam.active) return;
+  if (state.jam.role !== 'owner') {
+    toast('Only the jam owner can remove listeners.', '', 'user', 1800);
+    return;
+  }
+  const jam = state.jam.state;
+  const id = String(memberId || '').trim();
+  if (!jam || !id) return;
+  const member = (Array.isArray(jam.members) ? jam.members : []).find((item) => item.id === id);
+  if (!member || member.role === 'owner' || (jam.you && member.id === jam.you.id)) return;
+  const name = member.name || 'this listener';
+  const code = state.jam.code;
+  openConfirm({
+    title: `Remove ${name} from the jam?`,
+    message: `${name} will be disconnected from this jam. They can join again with the jam code.`,
+    confirmLabel: 'Remove listener', danger: true,
+    onConfirm: async () => {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(code)}/kick`, {
+        method: 'POST', body: { memberId: id },
+      });
+      closeModal();
+      if (data && data.jam) applyJamPlayback(data.jam);
+      toast(`Removed ${name} from the jam`, '', 'trash', 2200);
+    },
+  });
+}
+
 export async function restoreSavedJam() {
   const saved = readSavedJam();
   if (!saved) return;
@@ -218,11 +251,12 @@ export async function restoreSavedJam() {
     schedulePoll(POLL_INTERVAL_MS);
   } catch (error) {
     const message = String((error && error.message) || '');
-    if (/not found|not in this jam|token is required/i.test(message)) {
+    const notice = jamExitNotice(message);
+    if (notice) {
       resetJamState();
       clearSavedJam();
       updateJamIndicators();
-      toast('The jam ended.', '', 'jam', 2000);
+      toast(notice, '', 'jam', 2200);
     } else {
       // Keep the saved session so a network blip does not lose the jam.
       resetJamState();
@@ -331,11 +365,16 @@ function jamActiveHTML() {
     : `${esc(ownerName)} owns this jam. Anyone can add, remove and reorder songs in the queue. Only the owner controls playback.`;
   const membersHTML = members.map((member) => {
     const isYou = jam.you && member.id === jam.you.id;
+    const canKick = owner && !isYou && member.role !== 'owner';
     const initial = String(member.name || '?').trim().charAt(0).toUpperCase() || '?';
+    const kickButton = canKick
+      ? `<button class="icon-btn jam-kick-btn" type="button" data-action="jam-kick" data-member-id="${esc(member.id)}" aria-label="Remove ${esc(member.name || 'Listener')} from jam" title="Remove from jam">${icon('close')}</button>`
+      : '';
     return `<li class="jam-member">
       <span class="avatar">${esc(initial)}</span>
       <span class="jam-member-text"><strong>${esc(member.name || 'Listener')}${isYou ? ' <span class="jam-you">(you)</span>' : ''}</strong>${member.role === 'owner' ? '<small>Owner</small>' : '<small>Listener</small>'}</span>
       <span class="jam-online${member.online ? ' is-online' : ''}" title="${member.online ? 'Online' : 'Offline'}" aria-label="${member.online ? 'Online' : 'Offline'}"></span>
+      ${kickButton}
     </li>`;
   }).join('');
   const nowHTML = current ? `<div class="jam-now">

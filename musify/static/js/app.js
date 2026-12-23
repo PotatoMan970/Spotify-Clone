@@ -14,7 +14,7 @@ import {
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
   changeLyricOffset, toggleLyricsFollow, seekToLyric,
 } from './player.js';
-import { renderJamPage, hostJam, joinJam, leaveJam, endJam, restoreSavedJam } from './jam.js';
+import { renderJamPage, hostJam, joinJam, leaveJam, endJam, kickJamMember, restoreSavedJam } from './jam.js';
 import {
   renderHome, renderSearch, renderSearchIdle, runSearch, submitSearch, pickSuggestion, updateSearchUrl,
   fetchSuggestions, renderAlbum, renderRemotePlaylist, renderLocalPlaylist, renderLiked,
@@ -573,6 +573,7 @@ async function handleAction(el) {
     case 'jam-host': await hostJam(); break;
     case 'jam-leave': await leaveJam(); break;
     case 'jam-end': await endJam(); break;
+    case 'jam-kick': await kickJamMember(el.dataset.memberId || ''); break;
     case 'jam-copy': {
       const code = el.dataset.code || state.jam.code || '';
       if (code) await copyText(code, 'Jam code copied');

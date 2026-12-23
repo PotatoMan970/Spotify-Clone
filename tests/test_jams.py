@@ -252,6 +252,29 @@ class JamManagerTests(unittest.TestCase):
             self.manager.state(host2["code"], guest2["token"])
         self.assertEqual(ctx.exception.status, 404)
 
+    def test_owner_kicks_guest_and_guest_loses_access(self) -> None:
+        host = self.host()
+        guest = self.join(host, "Bob")
+        other = self.join(host, "Cara")
+        code = host["code"]
+        self.manager.replace_queue(code, host["token"], [track(1)], index=0, playing=True)
+        self.clock.advance(4)
+        view = self.manager.kick(code, host["token"], guest["memberId"])
+        self.assertEqual([m["name"] for m in view["members"]], ["Alice", "Cara"])
+        self.assertAlmostEqual(view["position"], 4, places=2)
+        with self.assertRaises(JamError) as ctx:
+            self.manager.state(code, guest["token"])
+        self.assertEqual(ctx.exception.status, 401)
+        with self.assertRaises(JamError) as ctx:
+            self.manager.kick(code, other["token"], host["memberId"])
+        self.assertEqual(ctx.exception.status, 403)
+        with self.assertRaises(JamError) as ctx:
+            self.manager.kick(code, host["token"], host["memberId"])
+        self.assertEqual(ctx.exception.status, 400)
+        with self.assertRaises(JamError) as ctx:
+            self.manager.kick(code, host["token"], "m-missing")
+        self.assertEqual(ctx.exception.status, 404)
+
     def test_stale_guests_are_pruned_but_active_guest_stays(self) -> None:
         host = self.host()
         guest_active = self.join(host, "Active")
@@ -365,6 +388,31 @@ class JamServerTests(unittest.TestCase):
         self.assertEqual((status, data["ended"]), (200, True))
         status, error = self.json("GET", f"/api/jams/{code}", headers=owner_headers)
         self.assertEqual(status, 404)
+
+    def test_http_owner_can_kick_guest(self) -> None:
+        status, host = self.json("POST", "/api/jams", {"name": "Alice"})
+        self.assertEqual(status, 201)
+        code = host["code"]
+        owner_headers = {"X-Jam-Token": host["token"]}
+        status, guest = self.json("POST", f"/api/jams/{code}/join", {"name": "Bob"})
+        self.assertEqual(status, 200)
+        guest_headers = {"X-Jam-Token": guest["token"]}
+
+        # Guests cannot remove listeners.
+        status, error = self.json("POST", f"/api/jams/{code}/kick", {"memberId": guest["memberId"]}, headers=guest_headers)
+        self.assertEqual(status, 403)
+        # The owner cannot remove themselves.
+        status, error = self.json("POST", f"/api/jams/{code}/kick", {"memberId": host["memberId"]}, headers=owner_headers)
+        self.assertEqual(status, 400)
+
+        status, data = self.json("POST", f"/api/jams/{code}/kick", {"memberId": guest["memberId"]}, headers=owner_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual([m["name"] for m in data["jam"]["members"]], ["Alice"])
+        status, error = self.json("GET", f"/api/jams/{code}", headers=guest_headers)
+        self.assertEqual(status, 401)
+        status, data = self.json("GET", f"/api/jams/{code}", headers=owner_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["jam"]["code"], code)
 
     def test_http_validation_and_bad_codes(self) -> None:
         status, error = self.json("POST", "/api/jams/ABC/join", {})

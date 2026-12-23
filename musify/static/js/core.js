@@ -208,7 +208,7 @@ async function sendFetch(path, options) {
   let data = null;
   try { data = await response.json(); } catch { /* empty body */ }
   if (!response.ok) {
-    if (response.status === 401 && !String(path).startsWith('/api/auth/')) {
+    if (response.status === 401 && !String(path).startsWith('/api/auth/') && !String(path).startsWith('/api/jams')) {
       window.dispatchEvent(new CustomEvent('musify:auth-required'));
     }
     throw new Error((data && data.error) || `Request failed (${response.status})`);

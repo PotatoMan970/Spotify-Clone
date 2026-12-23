@@ -182,7 +182,8 @@ python cli.py jam prev
 python cli.py jam jump 1
 python cli.py jam play-queue @tracks.json --index 0
 
-# Leave or end
+# Owner removes a listener, or leaves/ends the jam
+python cli.py jam kick <member-id>
 python cli.py --account Mia jam leave
 python cli.py jam end
 ```
@@ -194,7 +195,7 @@ Commands that take `TRACK`, `ALBUM`, `ARTIST` or `body` JSON accept inline JSON,
 ## Features
 
 - **YouTube Music everywhere:** home shelves, moods and genres, search with top result and Songs / Albums / Artists / Playlists / Videos filters, search suggestions, albums, artists, playlists, song radio, synced and plain lyrics, and music videos.
-- **Listening jams:** server-hosted shared rooms with a 6-character code, owner controls, member add/remove/reorder queue rights, join/leave, and server-clocked playback synchronized across devices.
+- **Listening jams:** server-hosted shared rooms with a 6-character code, owner controls, host removal of listeners, member add/remove/reorder queue rights, join/leave, and server-clocked playback synchronized across devices.
 - **Synchronized lyrics:** LRC parser, timed YouTube Music lyrics, strict LRCLIB fallback matching, per-song timing offset, tap-to-seek lines, and Follow auto-scroll that pauses when you browse manually.
 - **CLI and JSON API:** manage and read accounts and sign-in, catalogue, lyrics, library, playlists, downloads, state and jams from scripts, with `--json` output, saved session tokens and saved jam tokens.
 - **Playback:** audio relayed through the local server with seeking (HTTP Range), queue, shuffle, repeat off/all/one, play next, add to queue, drag-to-reorder upcoming songs, volume and mute.

@@ -314,6 +314,17 @@ class CliTests(unittest.TestCase):
         result_code, out, err = self.run_cli("jam", "state", "--json")
         self.assertEqual(result_code, 1)
 
+    def test_jam_cli_owner_can_kick_guest(self) -> None:
+        host = self.run_json("jam", "host", "--name", "Alice")
+        code = host["code"]
+        self.run_json("account", "create", "Bob")
+        guest = self.run_json("--account", "Bob", "jam", "join", code, "--json")
+        kicked = self.run_json("jam", "kick", guest["memberId"])
+        self.assertEqual([m["name"] for m in kicked["jam"]["members"]], ["Alice"])
+        result_code, out, err = self.run_cli("--account", "Bob", "jam", "state", "--json")
+        self.assertEqual(result_code, 1)
+        self.assertIn("not in this jam", err)
+
     def test_jam_cli_explicit_code_token_and_owner_leave(self) -> None:
         host = self.run_json("jam", "host")
         code, token = host["code"], host["token"]

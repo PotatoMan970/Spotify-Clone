@@ -515,6 +515,11 @@ class MusifyHandler(BaseHTTPRequestHandler):
                     if action == "end" and method == "POST":
                         self._json(200, app.jams.end(code, token))
                         return
+                    if action == "kick" and method == "POST":
+                        body = self._body()
+                        member_id = body.get("memberId", body.get("member_id"))
+                        self._json(200, {"jam": app.jams.kick(code, token, member_id)})
+                        return
                     if action == "queue" and method == "POST":
                         body = self._body()
                         tracks = body.get("tracks") if "tracks" in body else body.get("track")

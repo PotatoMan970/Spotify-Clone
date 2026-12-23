@@ -2,8 +2,9 @@
 
 A jam is a small room with a 6-character code. One member is the owner (the
 person who started it); other members join with the code and may leave at any
-time. Every member can add, remove and reorder songs in the shared queue. Only
-the owner controls play, pause, seek, next, previous and jumping to a track.
+time. The owner can remove guests from the room. Every member can add, remove
+and reorder songs in the shared queue. Only the owner controls play, pause,
+seek, next, previous and jumping to a track.
 
 The server is the single clock. Each state view carries the revision, the
 playing flag, a base position and the server's current time. Clients compute
@@ -349,6 +350,25 @@ class JamManager:
             jam, _member = self._auth_locked(code, token, owner_only=True)
             self._jams.pop(jam.code, None)
             return {"ended": True, "code": jam.code}
+
+    def kick(self, code: Any, token: Any, member_id: Any) -> dict[str, Any]:
+        with self._lock:
+            now_ms = self._now()
+            jam, member = self._auth_locked(code, token)
+            if member["id"] != jam.owner_id:
+                raise JamError(403, "Only the jam owner can remove listeners.")
+            target_id = str(member_id or "").strip()
+            if not target_id:
+                raise JamError(400, "memberId is required")
+            if target_id == jam.owner_id:
+                raise JamError(400, "The jam owner cannot be removed.")
+            if target_id not in jam.members:
+                raise JamError(404, "That listener is not in this jam.")
+            self._touch(member, now_ms)
+            jam.settle(now_ms)
+            self._remove_member_locked(jam, target_id)
+            self._bump_locked(jam, now_ms)
+            return self._view_locked(jam, member, now_ms)
 
     # ── Queue (all members) ──────────────────────────────────────────────────
     def add_tracks(self, code: Any, token: Any, raw_tracks: Any, index: Any = None) -> dict[str, Any]:

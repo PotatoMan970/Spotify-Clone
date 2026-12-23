@@ -426,7 +426,7 @@ def format_jam(jam: dict[str, Any]) -> str:
             continue
         online = "online" if member.get("online") else "offline"
         you_mark = " (you)" if member.get("id") == you.get("id") else ""
-        lines.append(f"  - {member.get('name') or '?'}{you_mark} · {member.get('role') or 'guest'} · {online}")
+        lines.append(f"  - {member.get('name') or '?'}{you_mark} · {member.get('role') or 'guest'} · {online} · {member.get('id') or '?'}")
     return "\n".join(lines)
 
 
@@ -1014,6 +1014,16 @@ def cmd_jam_end(ctx: Context, args: argparse.Namespace) -> Any:
     return data, f"Ended jam {code}."
 
 
+def cmd_jam_kick(ctx: Context, args: argparse.Namespace) -> Any:
+    code = ctx.jam_code()
+    data = ctx.jam_request(
+        "POST", f"/api/jams/{urlparse.quote(code, safe='')}/kick", code=code,
+        body={"memberId": args.member},
+    )
+    jam = data.get("jam") if isinstance(data, dict) else data
+    return data, format_jam(jam)
+
+
 def cmd_api(ctx: Context, args: argparse.Namespace) -> Any:
     method = str(args.method).upper()
     path = args.path
@@ -1240,6 +1250,8 @@ def build_parser() -> argparse.ArgumentParser:
     jju.set_defaults(jam_action="jump")
     jju.add_argument("index", type=int)
     jju.add_argument("--paused", action="store_true")
+    jk = jam_parser("kick", cmd_jam_kick, "Owner: remove a listener from the jam")
+    jk.add_argument("member", help="Listener ID from jam state")
     jam_parser("leave", cmd_jam_leave, "Leave the jam (the owner leaving ends it)")
     jam_parser("end", cmd_jam_end, "Owner: end the jam for everyone")
 

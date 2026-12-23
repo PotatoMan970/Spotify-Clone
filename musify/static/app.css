@@ -895,6 +895,8 @@ button, a, input, select, textarea, label { touch-action: manipulation; }
 .jam-you { color: var(--muted); font-weight: 500; }
 .jam-online { width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,.25); flex: 0 0 auto; }
 .jam-online.is-online { background: var(--accent); box-shadow: 0 0 0 3px rgba(30,215,96,.15); }
+.jam-kick-btn { width: 32px; height: 32px; margin-left: 4px; color: var(--muted); }
+.jam-kick-btn:hover { color: #fff; background: rgba(255,255,255,.12); }
 .jam-queue-list { display: flex; flex-direction: column; gap: 2px; width: 100%; }
 .jam-queue-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
 .jam-queue-row:hover { background: rgba(255,255,255,.07); }
