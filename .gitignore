@@ -1,0 +1,12 @@
+# Local library, profiles, downloads and desktop browser profile
+data/
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+
+# Local environments and secrets
+.venv/
+venv/
+.env
