@@ -426,7 +426,8 @@ class LyricsService:
         except (TypeError, ValueError):
             duration_sec = 0
 
-        meta_title = _one_line(title)
+        raw_title = _one_line(title)
+        meta_title = raw_title
         meta_artists = _split_artists(artist, artists)
         if (not meta_title or not meta_artists) and self.yt is not None:
             brief = None
@@ -438,6 +439,7 @@ class LyricsService:
                     brief = None
             if isinstance(brief, dict):
                 meta_title = meta_title or _one_line(brief.get("title"))
+                raw_title = raw_title or meta_title
                 if not meta_artists:
                     meta_artists = _split_artists(
                         brief.get("artist") or "",
@@ -449,16 +451,27 @@ class LyricsService:
                     except (TypeError, ValueError):
                         duration_sec = 0
 
+        raw_title = raw_title or meta_title
         if meta_title:
             meta_title = clean_title(meta_title, meta_artists)
         aliases = _split_artists(title_aliases) if title_aliases else []
         aliases = [clean_title(alias, meta_artists) for alias in aliases if _one_line(alias)]
-        if aliases and meta_title:
-            titles_to_try = [meta_title, *aliases]
-        elif aliases:
-            titles_to_try = aliases
-        else:
-            titles_to_try = [meta_title] if meta_title else []
+        candidates = [meta_title, *aliases] if meta_title else aliases
+        # If the cleaned title finds no lyrics, try the original title and a
+        # title with the artist name put back in front of the song name.
+        fallbacks: list[str] = []
+        if raw_title and raw_title.casefold() != meta_title.casefold():
+            fallbacks.append(raw_title)
+        if meta_title and meta_artists:
+            fallbacks.append(f"{meta_artists[0]} - {meta_title}")
+        seen_titles: set[str] = set()
+        titles_to_try: list[str] = []
+        for candidate in [*candidates, *fallbacks]:
+            candidate = _one_line(candidate)
+            key = candidate.casefold()
+            if candidate and key not in seen_titles:
+                seen_titles.add(key)
+                titles_to_try.append(candidate)
 
         cache_key = (
             video_id,
@@ -574,44 +587,45 @@ class LyricsService:
         return raw if isinstance(raw, (dict, list)) else None
 
     def _lrclib(self, titles: list[str], artists: list[str], duration_sec: int) -> dict[str, Any] | None:
-        wanted_title = titles[0]
-        query_title = _clean_title(wanted_title)
         query_artist = _first_artist(artists[0])
         enc_artist = quote_plus(query_artist)
-        enc_title = quote_plus(query_title)
 
-        urls: list[str] = []
-        if duration_sec > 0:
-            urls.append(f"{LRCLIB_GET}?artist_name={enc_artist}&track_name={enc_title}&duration={duration_sec}")
-        urls.append(f"{LRCLIB_GET}?artist_name={enc_artist}&track_name={enc_title}")
+        for wanted_title in titles:
+            query_title = _clean_title(wanted_title)
+            enc_title = quote_plus(query_title)
 
-        seen_urls: set[str] = set()
-        for url in urls:
-            if url in seen_urls:
-                continue
-            seen_urls.add(url)
-            data = self._fetch_json(url)
-            if not isinstance(data, dict):
-                continue
-            if not self._record_matches(data, titles, artists, duration_sec):
-                continue
-            answer = self._answer(data)
-            # An instrumental is an answer: this song has no words.
-            if answer is None:
-                return None
-            return answer
+            urls: list[str] = []
+            if duration_sec > 0:
+                urls.append(f"{LRCLIB_GET}?artist_name={enc_artist}&track_name={enc_title}&duration={duration_sec}")
+            urls.append(f"{LRCLIB_GET}?artist_name={enc_artist}&track_name={enc_title}")
 
-        search_url = f"{LRCLIB_SEARCH}?q={quote_plus(f'{query_artist} {query_title}'.strip())}"
-        data = self._fetch_json(search_url)
-        if isinstance(data, list):
-            for record in data:
-                if not isinstance(record, dict):
+            seen_urls: set[str] = set()
+            for url in urls:
+                if url in seen_urls:
                     continue
-                if not self._record_matches(record, titles, artists, duration_sec):
+                seen_urls.add(url)
+                data = self._fetch_json(url)
+                if not isinstance(data, dict):
                     continue
-                answer = self._answer(record)
-                if answer is not None:
-                    return answer
+                if not self._record_matches(data, [wanted_title], artists, duration_sec):
+                    continue
+                answer = self._answer(data)
+                # An instrumental is an answer: this song has no words.
+                if answer is None:
+                    return None
+                return answer
+
+            search_url = f"{LRCLIB_SEARCH}?q={quote_plus(f'{query_artist} {query_title}'.strip())}"
+            data = self._fetch_json(search_url)
+            if isinstance(data, list):
+                for record in data:
+                    if not isinstance(record, dict):
+                        continue
+                    if not self._record_matches(record, [wanted_title], artists, duration_sec):
+                        continue
+                    answer = self._answer(record)
+                    if answer is not None:
+                        return answer
         return None
 
     @staticmethod

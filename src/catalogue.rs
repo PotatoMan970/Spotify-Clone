@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -73,6 +73,8 @@ fn artist_line_from(uploader: &str) -> String {
 
 pub struct Catalogue {
     ytdlp: PathBuf,
+    python: PathBuf,
+    project_root: PathBuf,
     audio_dir: PathBuf,
     download_lock: Mutex<()>,
 }
@@ -102,7 +104,42 @@ impl Catalogue {
                 }
             }
         }
-        Self { ytdlp, audio_dir: data_dir.join("audio-cache"), download_lock: Mutex::new(()) }
+        let mut python = PathBuf::from("python3");
+        if let Some(custom) = env::var_os("MUSIFY_PYTHON") {
+            if !custom.is_empty() {
+                python = PathBuf::from(custom);
+            }
+        } else {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(cwd) = env::current_dir() {
+                candidates.push(cwd.join(".venv/bin/python"));
+            }
+            if let Ok(exe) = env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join(".venv/bin/python"));
+                    candidates.push(dir.join("../.venv/bin/python"));
+                }
+            }
+            for candidate in candidates {
+                if candidate.is_file() {
+                    python = candidate;
+                    break;
+                }
+            }
+        }
+        let mut project_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if !project_root.join("musify/lyrics_bridge.py").is_file() {
+            if let Ok(exe) = env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    if dir.join("musify/lyrics_bridge.py").is_file() {
+                        project_root = dir.to_path_buf();
+                    } else if dir.join("../musify/lyrics_bridge.py").is_file() {
+                        project_root = dir.join("..");
+                    }
+                }
+            }
+        }
+        Self { ytdlp, python, project_root, audio_dir: data_dir.join("audio-cache"), download_lock: Mutex::new(()) }
     }
 
     fn run(&self, args: &[String], timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
@@ -421,7 +458,7 @@ impl Catalogue {
         ]))
     }
 
-    pub fn lyrics(&self, video_id: &str) -> Value {
+    fn no_lyrics(video_id: &str) -> Value {
         obj(vec![
             ("videoId", s(video_id)),
             ("lines", arr(vec![])),
@@ -430,6 +467,80 @@ impl Catalogue {
             ("provider", Value::Null),
             ("hasTimestamps", b(false)),
         ])
+    }
+
+    pub fn lyrics(&self, video_id: &str, title: &str, artist: &str, duration: f64) -> Value {
+        let bridge = self.project_root.join("musify/lyrics_bridge.py");
+        if !bridge.is_file() {
+            return Self::no_lyrics(video_id);
+        }
+        let payload = obj(vec![
+            ("video_id", s(video_id)),
+            ("title", s(title)),
+            ("artist", s(artist)),
+            ("duration", n(duration.max(0.0))),
+        ]);
+        let mut command = Command::new(&self.python);
+        command
+            .arg(&bridge)
+            .current_dir(&self.project_root)
+            .env("PYTHONPATH", &self.project_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return Self::no_lyrics(video_id),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.to_json_string().as_bytes());
+        }
+        let mut stdout_pipe = match child.stdout.take() {
+            Some(pipe) => pipe,
+            None => return Self::no_lyrics(video_id),
+        };
+        let mut stderr_pipe = match child.stderr.take() {
+            Some(pipe) => pipe,
+            None => return Self::no_lyrics(video_id),
+        };
+        let stdout_handle = thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+        let started = Instant::now();
+        let mut status = None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(value)) => {
+                    status = Some(value);
+                    break;
+                }
+                Ok(None) => {
+                    if started.elapsed() > Duration::from_secs(25) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let _stderr = stderr_handle.join().unwrap_or_default();
+        if !status.map(|value| value.success()).unwrap_or(false) {
+            return Self::no_lyrics(video_id);
+        }
+        match parse(String::from_utf8_lossy(&stdout).trim()) {
+            Ok(value) if value.as_obj().is_some() => value,
+            _ => Self::no_lyrics(video_id),
+        }
     }
 
     pub fn audio_path(&self, video_id: &str) -> Result<PathBuf, AppError> {

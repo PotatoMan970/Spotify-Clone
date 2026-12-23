@@ -1061,7 +1061,8 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
     }
     if head == "lyrics" && method == "GET" && parts.len() == 3 {
         let video_id = valid_id(&parts[2], "video id")?;
-        return Ok(Response::json(200, &state.catalogue.lyrics(&video_id)));
+        let duration = req.q("duration").trim().parse::<f64>().unwrap_or(0.0);
+        return Ok(Response::json(200, &state.catalogue.lyrics(&video_id, req.q("title"), req.q("artist"), duration)));
     }
 
     if head == "remote" {
