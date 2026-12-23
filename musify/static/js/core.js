@@ -63,6 +63,10 @@ export const state = {
     position: 0, volume: 0.8, muted: false, playing: false, loading: false,
     loadedId: null, duration: 0, currentTime: 0, pendingSeek: 0, errorRetries: 0,
   },
+  devices: {
+    id: '', name: '', list: [], outputs: [], isOutput: false, sharedReady: false,
+    sharedActive: false, sharedPlaying: false,
+  },
 };
 
 let libraryChangeHandler = null;
@@ -236,8 +240,68 @@ export const entityCache = new Map();
 export const detailCache = new Map();
 export const contexts = new Map();
 
+const TITLE_NOISE = /(official|audio|video|lyric|visuali[sz]er|m\/v|\bmv\b|\bhd\b|\bhq\b|4k|remaster|explicit|color coded|clean version)/i;
+
+function normalizeArtistName(raw) {
+  let name = String(raw || '').trim();
+  for (let i = 0; i < 4; i += 1) {
+    const lower = name.toLowerCase();
+    if (lower.endsWith(' - topic') && name.length > 8) name = name.slice(0, -8).trim();
+    else if (lower.endsWith('vevo') && name.length > 4) name = name.slice(0, -4).trim();
+    else if (lower.endsWith(' official') && name.length > 9) name = name.slice(0, -9).trim();
+    else break;
+  }
+  return name;
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function cleanTitle(rawTitle, artist) {
+  const original = String(rawTitle || '').trim();
+  if (!original) return original;
+  let title = original;
+  title = title.replace(/\s*[\(\[\{【]([^\)\]\}】]*)[\)\]\}】]/g, (match, inner) => (TITLE_NOISE.test(inner) ? '' : match));
+  title = title.replace(/\s*[-–—:|]\s*(official\s+)?(music\s+video|lyric\s+video|video|audio|lyrics|visuali[sz]er|m\/v|mv|official)\s*$/i, '');
+  const candidates = [];
+  if (Array.isArray(artist)) {
+    for (const item of artist) {
+      if (item && typeof item === 'object' && item.name) candidates.push(item.name);
+      else if (typeof item === 'string') candidates.push(item);
+    }
+  }
+  if (typeof artist === 'string' && artist) {
+    for (const part of artist.split(',')) candidates.push(part);
+  }
+  for (const rawName of candidates) {
+    const names = new Set([normalizeArtistName(rawName), String(rawName || '').trim()]);
+    for (const candidate of names) {
+      if (!candidate || /^unknown artist$/i.test(candidate)) continue;
+      const escaped = escapeRegExp(candidate);
+      title = title.replace(new RegExp(`\\s*[\\(\\[\\{]\\s*${escaped}\\s*[\\)\\]\\}]`, 'gi'), '');
+      const prefix = new RegExp(`^\\s*${escaped}\\s*[-–—:|•/]\\s*`, 'i');
+      const suffix = new RegExp(`\\s*[-–—:|•/]\\s*${escaped}\\s*$`, 'i');
+      if (prefix.test(title)) { title = title.replace(prefix, ''); break; }
+      if (suffix.test(title)) { title = title.replace(suffix, ''); break; }
+    }
+  }
+  title = title.replace(/\s+/g, ' ').replace(/^[\s\-–—:|•/]+|[\s\-–—:|•/]+$/g, '').trim();
+  return title || original;
+}
+
 export function rememberTrack(track) {
-  if (track && track.id) trackCache.set(track.id, track);
+  if (track && track.id) {
+    if (typeof track.title === 'string') {
+      const artists = [];
+      if (Array.isArray(track.artists)) {
+        for (const item of track.artists) artists.push(item && typeof item === 'object' ? item.name : item);
+      }
+      if (track.artist) artists.push(track.artist);
+      track.title = cleanTitle(track.title, artists);
+    }
+    trackCache.set(track.id, track);
+  }
   return track;
 }
 

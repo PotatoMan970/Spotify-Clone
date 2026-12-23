@@ -9,7 +9,7 @@ import {
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
 } from './core.js';
 import {
-  restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge,
+  restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
   setVolume, toggleMute, removeQueueIndex, clearQueue, moveQueue, openNp, closeNp, setNpTab,
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
   changeLyricOffset, toggleLyricsFollow, seekToLyric,
@@ -549,6 +549,8 @@ async function handleAction(el) {
     case 'quick-open': openQuickItem(Number(el.dataset.index)); break;
 
     // Player transport
+    case 'open-devices': await openDevices(); break;
+    case 'toggle-output': await toggleOutputDevice(el.dataset.deviceId || ''); break;
     case 'toggle-play': togglePlay(); break;
     case 'next': nextTrack(); break;
     case 'prev': prevTrack(); break;

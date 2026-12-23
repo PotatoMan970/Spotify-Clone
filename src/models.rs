@@ -28,6 +28,138 @@ pub fn clean_display_name(value: &str, label: &str) -> Result<String, AppError> 
     Ok(name)
 }
 
+fn normalize_artist_name(raw: &str) -> String {
+    let mut name = raw.trim().to_string();
+    for _ in 0..4 {
+        let lower = name.to_ascii_lowercase();
+        let mut changed = false;
+        for suffix in [" - topic", "vevo", " official", " music"] {
+            if lower.ends_with(suffix) && name.len() > suffix.len() {
+                let cut = name.len() - suffix.len();
+                name = name[..cut].trim().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    name
+}
+
+fn strip_noise_segments(input: &str) -> String {
+    let noise = ["official", "audio", "video", "lyric", "visualizer", "visualiser", "m/v", "mv", "hd", "hq", "4k", "remaster", "explicit", "clean version", "color coded"];
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            if let Some(rel) = chars[index + 1..].iter().position(|item| *item == close) {
+                let end = index + 1 + rel;
+                let inner: String = chars[index + 1..end].iter().collect();
+                let lower = inner.to_lowercase();
+                let is_noise = noise.iter().any(|word| lower.contains(word)) && !lower.contains("feat") && !lower.contains("ft.");
+                if is_noise {
+                    index = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+fn strip_noise_suffix(input: &str) -> String {
+    let lower = input.to_lowercase();
+    let phrases = ["official music video", "official lyric video", "official audio", "official video", "music video", "lyric video", "visualizer", "visualiser", "official", "audio", "video", "lyrics", "m/v", "mv"];
+    for phrase in phrases {
+        for sep in [" - ", " – ", " — ", " | ", ": "] {
+            let needle = format!("{}{}", sep, phrase);
+            if lower.ends_with(&needle) {
+                let total = input.chars().count();
+                let cut = needle.chars().count();
+                if total > cut {
+                    return input.chars().take(total - cut).collect::<String>().trim().to_string();
+                }
+            }
+        }
+    }
+    input.to_string()
+}
+
+fn strip_artist_name(input: &str, artist: &str) -> String {
+    let trimmed = input.trim();
+    let candidate = artist.trim();
+    if candidate.is_empty() {
+        return trimmed.to_string();
+    }
+    let cand_len = candidate.chars().count();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let cand_lower = candidate.to_lowercase();
+    if chars.len() > cand_len {
+        let prefix: String = chars[..cand_len].iter().collect();
+        if prefix.to_lowercase() == cand_lower {
+            let rest: String = chars[cand_len..].iter().collect();
+            let rest = rest.trim_start();
+            for sep in ["-", "–", "—", ":", "|", "•", "/"] {
+                if let Some(after) = rest.strip_prefix(sep) {
+                    let after = after.trim();
+                    if !after.is_empty() {
+                        return after.to_string();
+                    }
+                }
+            }
+        }
+        let suffix: String = chars[chars.len() - cand_len..].iter().collect();
+        if suffix.to_lowercase() == cand_lower {
+            let body: String = chars[..chars.len() - cand_len].iter().collect();
+            let body = body.trim_end();
+            for sep in ["-", "–", "—", ":", "|", "•", "/"] {
+                if let Some(before) = body.strip_suffix(sep) {
+                    let before = before.trim();
+                    if !before.is_empty() {
+                        return before.to_string();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn clean_track_title(raw_title: &str, artist_candidates: &[String]) -> String {
+    let original = raw_title.trim();
+    if original.is_empty() {
+        return String::new();
+    }
+    let mut title = strip_noise_segments(original);
+    title = strip_noise_suffix(title.trim());
+    for candidate in artist_candidates {
+        let normalized = normalize_artist_name(candidate);
+        for variant in [normalized.as_str(), candidate.trim()] {
+            let stripped = strip_artist_name(&title, variant);
+            if stripped != title.trim() {
+                title = stripped;
+                break;
+            }
+        }
+    }
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title.trim_matches(|ch: char| ch.is_whitespace() || "-–—:|•/".contains(ch)).to_string();
+    if title.is_empty() { original.to_string() } else { title }
+}
+
 pub fn parse_duration(value: Option<&Value>) -> f64 {
     match value {
         Some(Value::Num(number)) if number.is_finite() => number.max(0.0),
@@ -112,6 +244,27 @@ pub fn track_from_local(raw: &Value) -> Result<Value, AppError> {
         artists.push(obj(vec![("name", s("Unknown artist"))]));
     }
     let artist_line = artists.iter().filter_map(|item| item.get("name").and_then(|v| v.as_str()).map(|v| v.to_string())).collect::<Vec<_>>().join(", ");
+    let mut title_candidates: Vec<String> = Vec::new();
+    for value in &artists {
+        if let Some(name) = value.get("name").and_then(|item| item.as_str()) {
+            if !name.eq_ignore_ascii_case("Unknown artist") {
+                title_candidates.push(name.to_string());
+            }
+        }
+    }
+    for part in text_of(raw.get("artist")).split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Unknown artist") {
+            title_candidates.push(trimmed.to_string());
+        }
+    }
+    for key in ["channel", "uploader"] {
+        let value = text_of(raw.get(key));
+        if !value.is_empty() && !value.eq_ignore_ascii_case("Unknown artist") {
+            title_candidates.push(value);
+        }
+    }
+    let title = clean_track_title(&title, &title_candidates);
 
     let mut thumb = text_of(raw.get("thumbnail"));
     if thumb.is_empty() {
