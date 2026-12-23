@@ -3,7 +3,7 @@
 
 import {
   $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI,
-  accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents, openModal,
+  accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents, openModal, cleanTitle,
 } from './core.js';
 
 const audio = els.audio;
@@ -1110,7 +1110,13 @@ export async function loadLyrics(id, force = false) {
   const track = currentTrack();
   const params = new URLSearchParams();
   if (track && track.id === id) {
-    if (track.title) params.set('title', track.title);
+    const artists = [];
+    if (Array.isArray(track.artists)) {
+      for (const item of track.artists) artists.push(item && typeof item === 'object' ? item.name : item);
+    }
+    if (track.artist) artists.push(track.artist);
+    const title = cleanTitle(track.title, artists);
+    if (title) params.set('title', title);
     if (track.artist) params.set('artist', track.artist);
     if (track.duration) params.set('duration', String(track.duration));
   }

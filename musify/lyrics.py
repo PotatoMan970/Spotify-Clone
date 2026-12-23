@@ -35,6 +35,10 @@ LATE_LINE_MS = 5_000
 LRCLIB_GET = "https://lrclib.net/api/get"
 LRCLIB_SEARCH = "https://lrclib.net/api/search"
 
+TITLE_NOISE = re.compile(r"(official|audio|video|lyric|visuali[sz]er|m/v|\bmv\b|\bhd\b|\bhq\b|4k|remaster|explicit|color coded|clean version)", re.I)
+BRACKET_SEGMENT = re.compile(r"\s*[\(\[\{【]([^\)\]\}】]*)[\)\]\}】]")
+ARTIST_SEPARATORS = "-–—:|•/"
+
 VERSION_WORDS = frozenset({
     "remaster", "remastered", "version", "edit", "mix", "remix", "radio",
     "extended", "album", "track", "live", "mono", "stereo", "acoustic",
@@ -195,8 +199,74 @@ def synced_for(lines: list[dict[str, Any]], duration_sec: int) -> bool:
 
 
 # ── Provider helpers ────────────────────────────────────────────────────────
+def _normalize_artist_name(raw: str) -> str:
+    name = _one_line(raw)
+    for _ in range(4):
+        lower = name.casefold()
+        for suffix in (" - topic", "vevo", " official", " music"):
+            if lower.endswith(suffix) and len(name) > len(suffix):
+                name = name[: len(name) - len(suffix)].strip()
+                break
+        else:
+            break
+    return name
+
+
+def clean_title(raw_title: str, artist: Any = None) -> str:
+    """Remove noise tags and the artist name from a song title."""
+    original = _one_line(raw_title)
+    if not original:
+        return original
+    title = BRACKET_SEGMENT.sub(
+        lambda match: "" if TITLE_NOISE.search(match.group(1) or "")
+        and "feat" not in (match.group(1) or "").casefold()
+        and "ft." not in (match.group(1) or "").casefold() else match.group(0),
+        original,
+    )
+    title = re.sub(
+        r"\s*[-–—:|]\s*(?:official\s+)?(?:music\s+video|lyric\s+video|video|audio|lyrics|visuali[sz]er|m/v|mv|official)\s*$",
+        "",
+        title,
+        flags=re.I,
+    )
+    candidates: list[str] = []
+    if isinstance(artist, str):
+        values = [artist]
+    elif isinstance(artist, (list, tuple)):
+        values = [str(item) for item in artist if item]
+    else:
+        values = []
+    for value in values:
+        for part in value.split(","):
+            name = _one_line(part)
+            if name and name.casefold() != "unknown artist":
+                candidates.append(name)
+    for raw_name in candidates:
+        for candidate in dict.fromkeys((_normalize_artist_name(raw_name), raw_name.strip())):
+            if not candidate:
+                continue
+            escaped = re.escape(candidate)
+            title = re.sub(
+                rf"\s*[\(\[\{{]\s*{escaped}\s*[\)\]\}}]",
+                "",
+                title,
+                flags=re.I,
+            )
+            prefix = re.compile(rf"^\s*{escaped}\s*[-–—:|•/]\s*", re.I)
+            suffix = re.compile(rf"\s*[-–—:|•/]\s*{escaped}\s*$", re.I)
+            if prefix.search(title):
+                title = prefix.sub("", title, count=1)
+                break
+            if suffix.search(title):
+                title = suffix.sub("", title, count=1)
+                break
+    title = _one_line(title).strip(f" {ARTIST_SEPARATORS}")
+    return title or original
+
+
 def _clean_title(title: str) -> str:
-    cleaned = _one_line(BRACKET_RE.sub(" ", _one_line(title)))
+    cleaned = clean_title(title)
+    cleaned = _one_line(BRACKET_RE.sub(" ", cleaned))
     return cleaned or _one_line(title)
 
 
@@ -379,7 +449,10 @@ class LyricsService:
                     except (TypeError, ValueError):
                         duration_sec = 0
 
+        if meta_title:
+            meta_title = clean_title(meta_title, meta_artists)
         aliases = _split_artists(title_aliases) if title_aliases else []
+        aliases = [clean_title(alias, meta_artists) for alias in aliases if _one_line(alias)]
         if aliases and meta_title:
             titles_to_try = [meta_title, *aliases]
         elif aliases:
