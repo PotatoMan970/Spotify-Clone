@@ -1170,12 +1170,19 @@ export function seekToLyric(startMs) {
   seekTo(target);
 }
 
+function lyricPositionMs() {
+  const cur = currentTrack();
+  if (!cur) return 0;
+  if (mirroringShared()) return Math.max(0, Number(p.currentTime ?? p.position) || 0) * 1000;
+  return (p.loadedId === cur.id ? Math.max(0, Number(p.currentTime) || 0) : 0) * 1000;
+}
+
 function highlightLyrics() {
   if (!state.np.open || state.np.tab !== 'lyrics') return;
   const lyrics = state.np.lyrics;
   if (!lyrics || !lyrics.data || !lyrics.data.hasTimestamps) return;
   const lines = lyrics.data.lines || [];
-  const positionMs = (currentTrack() && p.loadedId === currentTrack().id ? p.currentTime : 0) * 1000;
+  const positionMs = lyricPositionMs();
   const ms = positionMs - (Number(state.np.lyricsOffset) || 0);
   let index = -1;
   for (let i = 0; i < lines.length; i += 1) {
@@ -1575,6 +1582,7 @@ function mirrorSharedTrack(track, position, duration, playing) {
     p.queue[0] = track;
     updateProgressUI();
     updateTransportUI();
+    highlightLyrics();
   }
 }
 
