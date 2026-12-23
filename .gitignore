@@ -10,3 +10,6 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# Compiled Blaze binary
+musify-bin
