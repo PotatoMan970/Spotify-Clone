@@ -3,7 +3,7 @@
 
 import {
   $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI,
-  refreshDownloadUI, accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents,
+  accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents,
 } from './core.js';
 
 const audio = els.audio;
@@ -91,7 +91,6 @@ export function restorePlayer(saved) {
   audio.muted = false;
   updatePlayerUI();
   updateCurrentRows();
-  refreshDownloadUI();
 }
 
 // ── Persistence ─────────────────────────────────────────────────────────────
@@ -856,7 +855,6 @@ export function updatePlayerUI() {
   updateProgressUI();
   els.app.classList.toggle('is-playing', p.playing);
   document.title = cur ? `${cur.title} • ${cur.artist || 'Musify'} • Musify` : 'Musify';
-  refreshDownloadUI();
   updateNp();
   updateMediaSession();
 }

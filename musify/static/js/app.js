@@ -2,9 +2,9 @@
 // and drag-to-reorder for the queue.
 
 import {
-  $, $$, els, state, icon, esc, fmtTime, apiFetch, toast, setLibrary, setDownloads, parseRoute, currentTrack,
+  $, $$, els, state, icon, esc, fmtTime, apiFetch, toast, setLibrary, parseRoute, currentTrack,
   trackForId, findLocalPlaylist, closeMenu, activateMenuItem, closeModal, openProfileModal, openRenameAccountModal,
-  onLibraryChange, onDownloadsChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
+  onLibraryChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
   rememberItem, artContents, subtitleFor, typeLabel, hrefFor, navigate, saveRecentSearch,
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
 } from './core.js';
@@ -17,11 +17,11 @@ import {
 import { renderJamPage, hostJam, joinJam, leaveJam, endJam, restoreSavedJam } from './jam.js';
 import {
   renderHome, renderSearch, renderSearchIdle, runSearch, submitSearch, pickSuggestion, updateSearchUrl,
-  fetchSuggestions, renderAlbum, renderRemotePlaylist, renderLocalPlaylist, renderLiked, renderDownloads,
+  fetchSuggestions, renderAlbum, renderRemotePlaylist, renderLocalPlaylist, renderLiked,
   renderArtist, renderBrowse, renderLibrary, renderLibraryResults, handleRowPlay, toggleLikeById,
   toggleLikeCurrent, toggleSaveAlbumById, toggleFollowArtistById, playCard, openTrackMenu, openAddToPlaylist,
   addTrackToPlaylist, openPlaylistEditor, savePlaylistForm, openPlaylistMenu, confirmDeletePlaylist,
-  openSavedItemMenu, applyDetailFind, toggleDownloadTrack,
+  openSavedItemMenu, applyDetailFind,
 } from './pages.js';
 
 // ── Navigation chrome ───────────────────────────────────────────────────────
@@ -34,7 +34,6 @@ function updateNav(route) {
   const mobile = route.name === 'home' ? 'home' : (route.name === 'search' || route.name === 'browse') ? 'search' : route.name === 'jam' ? 'jam' : 'library';
   $$('.mobile-nav a').forEach((el) => el.classList.toggle('active', el.dataset.nav === mobile));
   $$('.liked-link').forEach((el) => el.classList.toggle('active', route.name === 'liked'));
-  $$('.downloads-link').forEach((el) => el.classList.toggle('active', route.name === 'downloads'));
   $$('.side-playlist').forEach((el) => el.classList.toggle('active', route.name === 'local' && el.dataset.nav === `local:${route.id}`));
 }
 
@@ -68,7 +67,6 @@ async function renderRoute() {
     case 'search': await renderSearch(token, route); break;
     case 'library': renderLibrary(token, { reset: true }); break;
     case 'liked': renderLiked(token); break;
-    case 'downloads': renderDownloads(token); break;
     case 'jam': renderJamPage(token, { force: true }); break;
     case 'local': await renderLocalPlaylist(token, route.id); break;
     case 'playlist': await renderRemotePlaylist(token, route.id); break;
@@ -290,7 +288,7 @@ function detailContext() {
   if (!detail) return null;
   const tracks = detail.tracks || [];
   if (!tracks.length) return null;
-  const type = detail.type === 'liked' ? 'liked' : detail.type === 'album' ? 'album' : detail.type === 'downloads' ? 'downloads' : 'playlist';
+  const type = detail.type === 'liked' ? 'liked' : detail.type === 'album' ? 'album' : 'playlist';
   return { tracks, source: { type, id: detail.id, title: detail.title || detail.name || 'Collection' } };
 }
 
@@ -335,7 +333,6 @@ function clearAccountClientState() {
   entityCache.clear();
   detailCache.clear();
   trackCache.clear();
-  setDownloads([], { notify: false });
   state.home = null;
   state.detail = null;
   state.detailQuery = '';
@@ -356,11 +353,10 @@ async function startSignedIn(account) {
   state.accounts = [account];
   refreshAccountUI();
   hideAuthGate();
-  const [library, savedPlayer, downloadsData] = await Promise.all([
-    apiFetch('/api/library'), apiFetch('/api/state'), apiFetch('/api/downloads'),
+  const [library, savedPlayer] = await Promise.all([
+    apiFetch('/api/library'), apiFetch('/api/state'),
   ]);
   setLibrary(library, { notify: false });
-  setDownloads(downloadsData.downloads || [], { notify: false });
   restorePlayer(savedPlayer);
   state.ready = true;
   await restoreSavedJam();
@@ -457,7 +453,7 @@ async function renameAccount(form) {
       state.account = renamed;
       state.accounts = [renamed];
       refreshAccountUI();
-      if (state.route.name === 'downloads' || state.route.name === 'liked') await renderRoute();
+      if (state.route.name === 'liked') await renderRoute();
     }
     toast('Account renamed', '', 'check');
   } catch (error) {
@@ -472,7 +468,7 @@ function confirmDeleteAccount(account) {
   if (!account) return;
   openConfirm({
     title: `Delete account "${account.name}"?`,
-    message: 'This removes the account, its liked songs, playlists, saved albums, queue and downloads from the server. This cannot be undone.',
+    message: 'This removes the account, its liked songs, playlists, saved albums and queue from the server. This cannot be undone.',
     confirmLabel: 'Delete account', danger: true,
     onConfirm: async () => {
       await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' });
@@ -542,11 +538,6 @@ async function handleAction(el) {
     case 'delete-account': {
       const account = state.account;
       if (account && (!id || account.id === id)) confirmDeleteAccount(account);
-      break;
-    }
-    case 'download-current': {
-      const track = currentTrack();
-      if (track) await toggleDownloadTrack(track);
       break;
     }
     case 'boot-retry': await boot(); break;
@@ -910,16 +901,6 @@ onLibraryChange(() => {
       renderLocalPlaylist(++state.renderToken, state.route.id);
       requestAnimationFrame(() => { els.main.scrollTop = scroll; });
     }
-  }
-});
-
-onDownloadsChange(() => {
-  if (state.route.name === 'downloads') {
-    const scroll = els.main ? els.main.scrollTop : 0;
-    renderDownloads(++state.renderToken);
-    requestAnimationFrame(() => { if (els.main) els.main.scrollTop = scroll; });
-  } else if (state.route.name === 'library') {
-    renderLibraryResults();
   }
 });
 

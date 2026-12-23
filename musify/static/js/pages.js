@@ -5,7 +5,7 @@ import {
   $, $$, els, state, icon, setUse, esc, fmtTime, fmtTotal, fmtDate, plural, heroColor, setHero,
   typeLabel, subtitleFor, hrefFor, apiFetch, toast, entityCache, detailCache, rememberTrack,
   rememberItem, ensureEntity, registerContext, trackForId, findLocalPlaylist, isLiked,
-  isAlbumSaved, isArtistFollowed, isDownloaded, setLibrary, setDownloads, refreshLikeUI, refreshSaveUI, artContents,
+  isAlbumSaved, isArtistFollowed, setLibrary, refreshLikeUI, refreshSaveUI, artContents,
   skeletonCardsHTML, skeletonRowsHTML, detailSkeletonHTML, emptyStateHTML, noticeHTML,
   openMenu, openModal, closeModal, openConfirm, navigate, saveRecentSearch, contexts,
 } from './core.js';
@@ -480,20 +480,16 @@ function likedCoverHTML(tracks) {
 function detailCoverHTML(data, variant) {
   if (variant === 'liked') return likedCoverHTML(data.tracks || []);
   const thumb = data.thumbnail || data.thumbnailUrl || (data.tracks && data.tracks[0] && data.tracks[0].thumbnail) || '';
-  const fallback = variant === 'album' ? 'disc' : variant === 'downloads' ? 'download' : 'music-list';
-  if (variant === 'downloads' && !thumb) return `<div class="detail-cover downloads-cover">${icon('download')}</div>`;
+  const fallback = variant === 'album' ? 'disc' : 'music-list';
   return `<div class="detail-cover art-wrap">${artContents({ thumbnail: thumb, thumbnailUrl: thumb }, fallback)}</div>`;
 }
 
 function detailSource(data, variant) {
-  const type = variant === 'liked' ? 'liked' : variant === 'downloads' ? 'downloads' : data.type || (variant === 'album' ? 'album' : 'playlist');
+  const type = variant === 'liked' ? 'liked' : data.type || (variant === 'album' ? 'album' : 'playlist');
   return { type, id: data.id, title: data.title || data.name || 'Collection' };
 }
 
 function emptyTracksHTML(variant) {
-  if (variant === 'downloads') {
-    return emptyStateHTML({ iconName: 'download', title: 'No downloads yet', text: 'Open the three-dot menu on any song and choose Download for offline. Downloaded songs play without internet in the desktop app.', actions: '<button class="pill-btn primary" type="button" data-action="goto-search">Find music</button>' });
-  }
   if (variant === 'liked') {
     return emptyStateHTML({ iconName: 'heart', title: 'Songs you like will appear here', text: 'Tap the heart on any song, then play them all from this page.', actions: '<button class="pill-btn primary" type="button" data-action="goto-search">Find music</button>' });
   }
@@ -512,8 +508,8 @@ function detailPageHTML(data, variant) {
   const title = data.title || data.name || 'Untitled';
   const total = tracks.reduce((sum, track) => sum + (Number(track.duration) || 0), 0);
   const author = data.artist || data.author || 'YouTube Music';
-  const showDate = variant === 'liked' || variant === 'local' || variant === 'downloads' || data.local === true;
-  const typeText = variant === 'album' ? 'Album' : variant === 'local' ? 'Playlist' : variant === 'liked' ? 'Playlist' : variant === 'downloads' ? 'Offline' : 'Playlist';
+  const showDate = variant === 'liked' || variant === 'local' || data.local === true;
+  const typeText = variant === 'album' ? 'Album' : variant === 'local' || variant === 'liked' ? 'Playlist' : 'Playlist';
   const authorRow = variant === 'album'
     ? `${artistTextLinks(data)}${data.year ? `<span class="dot"></span><span>${esc(data.year)}</span>` : ''}`
     : `<span class="avatar">${esc(firstLetter(author))}</span><strong>${esc(author)}</strong>`;
@@ -528,7 +524,7 @@ function detailPageHTML(data, variant) {
   } else if (variant === 'playlist') {
     actions += `<button class="icon-btn icon-action" type="button" data-action="copy-playlist-link" data-id="${esc(data.id)}" title="Copy YouTube Music link" aria-label="Copy YouTube Music link">${icon('link')}</button>`;
   }
-  const findLabel = variant === 'downloads' ? 'Find in downloads' : 'Find in playlist';
+  const findLabel = 'Find in playlist';
   const findBox = tracks.length
     ? `<div class="detail-find">${icon('search')}<input id="find-input" type="search" placeholder="${findLabel}" autocomplete="off" aria-label="${findLabel}"><button class="icon-btn" type="button" data-action="clear-find" aria-label="Clear find">${icon('close')}</button></div>`
     : '';
@@ -675,20 +671,6 @@ export async function renderLocalPlaylist(token, id) {
   afterDetailRender();
 }
 
-export function renderDownloads(token) {
-  setHero('hsl(160 35% 22%)');
-  const tracks = (state.downloads || []).map((track) => ({ ...track, addedAt: track.downloadedAt || track.addedAt || '' }));
-  const owner = (state.account && state.account.name) || 'You';
-  const data = {
-    type: 'downloads', id: 'downloads', local: true, title: 'Downloads', author: owner,
-    description: 'Songs saved on this computer for offline listening. They play even when there is no internet connection.',
-    tracks, thumbnail: '', year: '',
-  };
-  state.detail = data;
-  els.view.innerHTML = detailPageHTML(data, 'downloads');
-  afterDetailRender();
-}
-
 export function renderLiked(token) {
   setHero('hsl(246 48% 30%)');
   const liked = ((state.library && state.library.liked) || []).slice();
@@ -816,10 +798,6 @@ function libraryRowHTML(type, item, { pinned = false } = {}) {
     href = '#/liked';
     cover = `<span class="list-cover liked">${icon('heart-fill')}</span>`;
     sub = plural(item.trackCount || 0, 'liked song');
-  } else if (type === 'downloads') {
-    href = '#/downloads';
-    cover = `<span class="list-cover downloads-cover">${icon('download')}</span>`;
-    sub = `Offline on this computer · ${plural(item.trackCount || 0, 'song')}`;
   } else if (type === 'playlist') {
     href = `#/local/${encodeURIComponent(item.id)}`;
     rememberItem({ ...item, type: 'playlist', local: true });
@@ -878,9 +856,6 @@ function libraryResultsHTML(source, isSearch) {
 
   if (!isSearch && (filter === 'all' || filter === 'playlists')) {
     html += libraryRowHTML('liked', { type: 'liked', id: 'liked', title: 'Liked Songs', trackCount: likedAll.length }, { pinned: true });
-  }
-  if (!isSearch && filter === 'all') {
-    html += libraryRowHTML('downloads', { type: 'downloads', id: 'downloads', title: 'Downloads', trackCount: (state.downloads || []).length }, { pinned: true });
   }
   if (showLiked && liked.length) {
     const sourceObj = { type: 'liked', id: 'liked', title: 'Liked Songs' };
@@ -1081,56 +1056,11 @@ export async function copyTrackLink(track) {
   } catch { toast('Could not copy the link.', 'error'); }
 }
 
-// ── Offline downloads ───────────────────────────────────────────────────────
-export async function downloadTrack(track, button = null) {
-  if (!track || !track.id) return;
-  if (state.downloadingIds.has(track.id)) {
-    toast('This song is already downloading.', '', 'download');
-    return;
-  }
-  state.downloadingIds.add(track.id);
-  const title = track.title || 'This song';
-  if (button) { button.disabled = true; button.classList.add('is-busy'); }
-  toast(`Downloading "${title}"…`, '', 'download', 1800);
-  try {
-    const data = await apiFetch(`/api/downloads/${encodeURIComponent(track.id)}`, { method: 'POST', body: { track } });
-    setDownloads(data.downloads || []);
-    toast(`"${title}" is saved for offline listening`, '', 'check', 3200);
-  } catch (error) {
-    toast(error.message || 'Could not download this song.', 'error', null, 4200);
-  } finally {
-    state.downloadingIds.delete(track.id);
-    if (button) { button.disabled = false; button.classList.remove('is-busy'); }
-  }
-}
-
-export async function removeDownload(track, button = null) {
-  if (!track || !track.id) return;
-  const title = track.title || 'This song';
-  if (button) { button.disabled = true; button.classList.add('is-busy'); }
-  try {
-    const data = await apiFetch(`/api/downloads/${encodeURIComponent(track.id)}`, { method: 'DELETE' });
-    setDownloads(data.downloads || []);
-    toast(`Removed download: "${title}"`, '', 'trash');
-  } catch (error) {
-    toast(error.message || 'Could not remove the download.', 'error', null, 4200);
-  } finally {
-    if (button) { button.disabled = false; button.classList.remove('is-busy'); }
-  }
-}
-
-export function toggleDownloadTrack(track) {
-  if (!track || !track.id) return;
-  if (isDownloaded(track.id)) return removeDownload(track);
-  return downloadTrack(track);
-}
-
 export function openTrackMenu(track, anchor) {
   if (!track) return;
   const artist = (track.artists || []).find((item) => item && item.id);
   const album = track.album && track.album.id ? track.album : null;
   const liked = isLiked(track.id);
-  const downloaded = isDownloaded(track.id);
   const inJam = !!(state.jam && state.jam.active);
   const jamOwner = inJam && state.jam.role === 'owner';
   const items = [];
@@ -1147,7 +1077,6 @@ export function openTrackMenu(track, anchor) {
   }
   items.push(
     { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
-    { label: downloaded ? 'Remove download' : 'Download for offline', icon: downloaded ? 'check' : 'download', onClick: () => toggleDownloadTrack(track) },
     { sep: true },
   );
   if (album) items.push({ label: 'Go to album', icon: 'disc', onClick: () => navigate(`/album/${encodeURIComponent(album.id)}`) });

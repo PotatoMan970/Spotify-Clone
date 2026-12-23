@@ -30,9 +30,6 @@ export const state = {
   likedIds: new Set(),
   savedAlbumIds: new Set(),
   followedArtistIds: new Set(),
-  downloads: [],
-  downloadIds: new Set(),
-  downloadingIds: new Set(),
   home: null,
   moods: null,
   moodsLoading: false,
@@ -70,10 +67,8 @@ export const state = {
 
 let libraryChangeHandler = null;
 let playerChangeHandler = null;
-let downloadsChangeHandler = null;
 export function onLibraryChange(handler) { libraryChangeHandler = handler; }
 export function onPlayerChange(handler) { playerChangeHandler = handler; }
-export function onDownloadsChange(handler) { downloadsChangeHandler = handler; }
 export function notifyPlayerChange() { if (playerChangeHandler) playerChangeHandler(); }
 
 // ── Formatting and HTML safety ──────────────────────────────────────────────
@@ -271,7 +266,7 @@ export function trackForId(id) {
   if (inQueue) return rememberTrack(inQueue);
   const library = state.library;
   if (library) {
-    const pools = [library.liked, library.recent, state.downloads || [], ...(library.playlists || []).map((p) => p.tracks || [])];
+    const pools = [library.liked, library.recent, ...(library.playlists || []).map((p) => p.tracks || [])];
     for (const pool of pools) {
       const found = (pool || []).find((track) => track && track.id === id);
       if (found) return rememberTrack(found);
@@ -307,39 +302,6 @@ export function setLibrary(library, { notify = true } = {}) {
   refreshLikeUI();
   refreshSaveUI();
   if (notify && libraryChangeHandler) libraryChangeHandler(library);
-}
-
-// ── Offline downloads ───────────────────────────────────────────────────────
-export function isDownloaded(id) { return !!id && state.downloadIds.has(id); }
-
-export function setDownloads(list, { notify = true } = {}) {
-  const clean = (list || []).filter((track) => track && track.id);
-  state.downloads = clean;
-  state.downloadIds = new Set(clean.map((track) => track.id));
-  clean.forEach(rememberTrack);
-  refreshDownloadUI();
-  if (notify && downloadsChangeHandler) downloadsChangeHandler(clean);
-}
-
-export function refreshDownloadUI() {
-  const countEl = $('#side-download-count');
-  if (countEl) countEl.textContent = plural(state.downloads.length, 'song');
-  const track = currentTrack();
-  const downloaded = !!track && isDownloaded(track.id);
-  for (const button of $$('.js-download-current')) {
-    button.hidden = !track;
-    button.disabled = !track;
-    button.classList.toggle('is-active', downloaded);
-    setUse(button, downloaded ? 'check' : 'download');
-    button.title = downloaded ? 'Remove download' : 'Download for offline';
-    button.setAttribute('aria-label', downloaded ? 'Remove download' : 'Download for offline');
-  }
-  for (const button of $$('[data-download-id]')) {
-    const id = button.dataset.downloadId;
-    const on = isDownloaded(id);
-    button.classList.toggle('is-active', on);
-    button.setAttribute('aria-pressed', on ? 'true' : 'false');
-  }
 }
 
 export function refreshLikeUI() {
@@ -596,7 +558,7 @@ export function openRenameAccountModal(account) {
 }
 
 // ── Routing helpers ─────────────────────────────────────────────────────────
-const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'downloads', 'jam']);
+const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'jam']);
 
 export function parseRoute() {
   const raw = location.hash.replace(/^#\/?/, '') || 'home';
