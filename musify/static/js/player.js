@@ -1187,8 +1187,18 @@ function highlightLyrics() {
   state.np.lyricIndex = index;
   const nodes = $$('.lyrics-line', els.npTabBody);
   nodes.forEach((node, i) => node.classList.toggle('active', i === index));
-  if (index >= 0 && nodes[index] && state.np.lyricsFollow) {
-    try { nodes[index].scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { /* ignore */ }
+  if (index >= 0 && nodes[index] && state.np.lyricsFollow && els.npTabBody) {
+    const container = els.npTabBody;
+    const boxRect = container.getBoundingClientRect();
+    const nodeRect = nodes[index].getBoundingClientRect();
+    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const target = container.scrollTop + (nodeRect.top - boxRect.top) - (boxRect.height - nodeRect.height) / 2;
+    const top = Math.max(0, Math.min(maxTop, target));
+    try {
+      container.scrollTo({ top, behavior: 'smooth' });
+    } catch {
+      container.scrollTop = top;
+    }
   }
 }
 
