@@ -4,7 +4,7 @@
 import {
   $, $$, els, state, icon, esc, fmtTime, apiFetch, toast, setLibrary, setDownloads, parseRoute, currentTrack,
   trackForId, findLocalPlaylist, closeMenu, activateMenuItem, closeModal, openProfileModal, openRenameAccountModal,
-  onLibraryChange, onDownloadsChange, refreshAccountUI, rememberAccount, storedAccountId, openConfirm,
+  onLibraryChange, onDownloadsChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
   rememberItem, artContents, subtitleFor, typeLabel, hrefFor, navigate, saveRecentSearch,
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
 } from './core.js';
@@ -12,7 +12,9 @@ import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy,
   setVolume, toggleMute, removeQueueIndex, clearQueue, moveQueue, openNp, closeNp, setNpTab,
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
+  changeLyricOffset, toggleLyricsFollow, seekToLyric,
 } from './player.js';
+import { renderJamPage, hostJam, joinJam, leaveJam, endJam, restoreSavedJam } from './jam.js';
 import {
   renderHome, renderSearch, renderSearchIdle, runSearch, submitSearch, pickSuggestion, updateSearchUrl,
   fetchSuggestions, renderAlbum, renderRemotePlaylist, renderLocalPlaylist, renderLiked, renderDownloads,
@@ -27,8 +29,9 @@ function updateNav(route) {
   let top = 'library';
   if (route.name === 'home') top = 'home';
   else if (route.name === 'search' || route.name === 'browse') top = 'search';
+  else if (route.name === 'jam') top = 'jam';
   $$('.side-nav .side-link').forEach((el) => el.classList.toggle('active', el.dataset.nav === top));
-  const mobile = route.name === 'home' ? 'home' : (route.name === 'search' || route.name === 'browse') ? 'search' : 'library';
+  const mobile = route.name === 'home' ? 'home' : (route.name === 'search' || route.name === 'browse') ? 'search' : route.name === 'jam' ? 'jam' : 'library';
   $$('.mobile-nav a').forEach((el) => el.classList.toggle('active', el.dataset.nav === mobile));
   $$('.liked-link').forEach((el) => el.classList.toggle('active', route.name === 'liked'));
   $$('.downloads-link').forEach((el) => el.classList.toggle('active', route.name === 'downloads'));
@@ -66,6 +69,7 @@ async function renderRoute() {
     case 'library': renderLibrary(token, { reset: true }); break;
     case 'liked': renderLiked(token); break;
     case 'downloads': renderDownloads(token); break;
+    case 'jam': renderJamPage(token, { force: true }); break;
     case 'local': await renderLocalPlaylist(token, route.id); break;
     case 'playlist': await renderRemotePlaylist(token, route.id); break;
     case 'album': await renderAlbum(token, route.id); break;
@@ -312,19 +316,10 @@ function playLiked() {
   playQueue(liked, 0, { type: 'liked', id: 'liked', title: 'Liked Songs' });
 }
 
-// ── Family profiles ─────────────────────────────────────────────────────────
-async function switchAccount(accountId, { announce = true } = {}) {
-  const target = (state.accounts || []).find((account) => account.id === accountId);
-  if (!target) { toast('That profile is no longer available.', 'error'); return false; }
-  if (state.account && state.account.id === accountId) { closeModal(); return true; }
-  closeMenu();
-  closeModal();
-  // Save the old profile's queue before any data changes, unless that profile
-  // was just deleted.
-  const oldAccount = state.account;
-  if (oldAccount && (state.accounts || []).some((account) => account.id === oldAccount.id)) {
-    try { await persistStateNow(); } catch { /* best effort */ }
-  }
+// ── Server accounts and sign-in ─────────────────────────────────────────────
+let authSubmitting = false;
+
+function clearAccountClientState() {
   state.ready = false;
   clearTimers();
   state.search.seq += 1;
@@ -340,9 +335,6 @@ async function switchAccount(accountId, { announce = true } = {}) {
   entityCache.clear();
   detailCache.clear();
   trackCache.clear();
-  state.account = target;
-  rememberAccount(target.id);
-  refreshAccountUI();
   setDownloads([], { notify: false });
   state.home = null;
   state.detail = null;
@@ -356,49 +348,92 @@ async function switchAccount(accountId, { announce = true } = {}) {
   state.libraryUI.filter = 'all';
   state.libraryUI.results = null;
   state.libraryUI.loading = false;
+}
+
+async function startSignedIn(account) {
+  clearAccountClientState();
+  state.account = account;
+  state.accounts = [account];
+  refreshAccountUI();
+  hideAuthGate();
+  const [library, savedPlayer, downloadsData] = await Promise.all([
+    apiFetch('/api/library'), apiFetch('/api/state'), apiFetch('/api/downloads'),
+  ]);
+  setLibrary(library, { notify: false });
+  setDownloads(downloadsData.downloads || [], { notify: false });
+  restorePlayer(savedPlayer);
+  state.ready = true;
+  await restoreSavedJam();
+  await renderRoute();
+}
+
+async function handleAuthForm(form) {
+  if (authSubmitting) return;
+  const mode = form.dataset.mode === 'register' ? 'register' : 'login';
+  const nameInput = form.querySelector('input[name="name"]');
+  const passwordInput = form.querySelector('input[name="password"]');
+  const name = (nameInput && nameInput.value.trim()) || '';
+  const password = (passwordInput && passwordInput.value) || '';
+  if (!name) {
+    showAuthGate(mode, { error: 'Enter your account name.' });
+    return;
+  }
+  if (mode === 'register' && password.length < 4) {
+    showAuthGate(mode, { error: 'Use a password with at least 4 characters.', name });
+    return;
+  }
+  authSubmitting = true;
+  const button = form.querySelector('button[type="submit"]');
+  if (button) button.disabled = true;
   try {
-    const [library, savedPlayer, downloadsData] = await Promise.all([
-      apiFetch('/api/library'), apiFetch('/api/state'), apiFetch('/api/downloads'),
-    ]);
-    setLibrary(library, { notify: false });
-    setDownloads(downloadsData.downloads || [], { notify: false });
-    restorePlayer(savedPlayer);
-    state.ready = true;
-    const route = parseRoute();
-    if (route.name === 'local' && !findLocalPlaylist(route.id)) {
-      if (location.hash === '#/home') await renderRoute();
-      else navigate('/home');
-    } else {
-      await renderRoute();
-    }
-    if (announce) toast(`Switched to ${target.name}`, '', 'user', 1800);
-    return true;
+    const data = await apiFetch(`/api/auth/${mode}`, { method: 'POST', body: { name, password } });
+    const account = data.account;
+    if (!account) throw new Error('The server did not return the account.');
+    await startSignedIn(account);
+    toast(mode === 'register' ? `Created account "${account.name}"` : `Signed in as ${account.name}`, '', 'check');
   } catch (error) {
-    console.error(error);
-    state.ready = true;
-    toast(error.message || 'Could not switch profile.', 'error', null, 4200);
-    return false;
+    showAuthGate(mode, { error: error.message || 'Could not sign in. Try again.', name });
+  } finally {
+    authSubmitting = false;
+    if (button && button.isConnected) button.disabled = false;
   }
 }
 
-async function createAccount(form) {
+async function signOut() {
+  try { await persistStateNow(); } catch { /* best effort */ }
+  try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch { /* clear local view anyway */ }
+  try { sessionStorage.removeItem('musify.jam'); } catch { /* ignore */ }
+  try { localStorage.removeItem('musify.account'); } catch { /* ignore */ }
+  closeModal();
+  location.reload();
+}
+
+async function changeAccountPassword(form) {
   if (state.modal.submitting) return;
-  const input = form.querySelector('input[name="name"]');
-  const name = (input && input.value.trim()) || '';
-  if (!name) { toast('Enter a name for the new profile.', 'error'); if (input) input.focus(); return; }
+  const currentInput = form.querySelector('input[name="currentPassword"]');
+  const newInput = form.querySelector('input[name="newPassword"]');
+  const newPassword = (newInput && newInput.value) || '';
+  if (newPassword.length < 4) {
+    toast('Use a password with at least 4 characters.', 'error');
+    if (newInput) newInput.focus();
+    return;
+  }
   state.modal.submitting = true;
   const button = form.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
   try {
-    const data = await apiFetch('/api/accounts', { method: 'POST', body: { name } });
-    state.accounts = data.accounts || state.accounts;
-    const created = data.account || (state.accounts || []).find((account) => account.name === name);
+    const body = { newPassword };
+    if (currentInput) body.currentPassword = currentInput.value || '';
+    const data = await apiFetch('/api/auth/password', { method: 'POST', body });
+    const hadPassword = !!(state.account && state.account.hasPassword);
+    if (data.account) state.account = data.account;
+    else if (state.account) state.account = { ...state.account, hasPassword: true };
+    state.accounts = state.account ? [state.account] : [];
+    refreshAccountUI();
     closeModal();
-    if (!created) throw new Error('The profile was created, but it could not be selected.');
-    const switched = await switchAccount(created.id, { announce: false });
-    if (switched) toast(`Created profile "${created.name}"`, '', 'check');
+    toast(hadPassword ? 'Password changed' : 'Password set', '', 'check');
   } catch (error) {
-    toast(error.message || 'Could not create the profile.', 'error', null, 4200);
+    toast(error.message || 'Could not update the password.', 'error', null, 4200);
   } finally {
     state.modal.submitting = false;
     if (button && button.isConnected) button.disabled = false;
@@ -410,24 +445,23 @@ async function renameAccount(form) {
   const id = form.dataset.id || '';
   const input = form.querySelector('input[name="name"]');
   const name = (input && input.value.trim()) || '';
-  if (!name) { toast('Enter a profile name.', 'error'); if (input) input.focus(); return; }
+  if (!name) { toast('Enter an account name.', 'error'); if (input) input.focus(); return; }
   state.modal.submitting = true;
   const button = form.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
   try {
     const data = await apiFetch(`/api/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: { name } });
-    state.accounts = data.accounts || state.accounts;
     const renamed = data.account || (state.accounts || []).find((account) => account.id === id);
     closeModal();
     if (state.account && state.account.id === id && renamed) {
       state.account = renamed;
-      rememberAccount(renamed.id);
+      state.accounts = [renamed];
       refreshAccountUI();
       if (state.route.name === 'downloads' || state.route.name === 'liked') await renderRoute();
     }
-    toast('Profile renamed', '', 'check');
+    toast('Account renamed', '', 'check');
   } catch (error) {
-    toast(error.message || 'Could not rename the profile.', 'error', null, 4200);
+    toast(error.message || 'Could not rename the account.', 'error', null, 4200);
   } finally {
     state.modal.submitting = false;
     if (button && button.isConnected) button.disabled = false;
@@ -437,22 +471,15 @@ async function renameAccount(form) {
 function confirmDeleteAccount(account) {
   if (!account) return;
   openConfirm({
-    title: `Delete profile "${account.name}"?`,
-    message: 'Their liked songs, playlists, saved albums, queue and downloads will be removed from this computer. This cannot be undone.',
-    confirmLabel: 'Delete profile', danger: true,
+    title: `Delete account "${account.name}"?`,
+    message: 'This removes the account, its liked songs, playlists, saved albums, queue and downloads from the server. This cannot be undone.',
+    confirmLabel: 'Delete account', danger: true,
     onConfirm: async () => {
-      const wasActive = !!state.account && state.account.id === account.id;
-      const data = await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' });
-      state.accounts = data.accounts || [];
+      await apiFetch(`/api/accounts/${encodeURIComponent(account.id)}`, { method: 'DELETE' });
+      try { sessionStorage.removeItem('musify.jam'); } catch { /* ignore */ }
       closeModal();
-      if (wasActive) {
-        const next = state.accounts.find((item) => item.id === data.defaultId) || state.accounts[0];
-        if (next) await switchAccount(next.id, { announce: false });
-        toast(`Deleted profile "${account.name}"`, '', 'trash');
-      } else {
-        openProfileModal();
-        toast(`Deleted profile "${account.name}"`, '', 'trash');
-      }
+      toast(`Deleted account "${account.name}"`, '', 'trash');
+      setTimeout(() => location.reload(), 250);
     },
   });
 }
@@ -505,15 +532,16 @@ async function handleAction(el) {
       break;
     }
     case 'open-profile': openProfileModal(); break;
-    case 'switch-account': await switchAccount(id); break;
+    case 'auth-tab': showAuthGate(el.dataset.mode === 'register' ? 'register' : 'login'); break;
+    case 'sign-out': await signOut(); break;
     case 'rename-account': {
-      const account = (state.accounts || []).find((item) => item.id === id);
-      if (account) openRenameAccountModal(account);
+      const account = state.account;
+      if (account && (!id || account.id === id)) openRenameAccountModal(account);
       break;
     }
     case 'delete-account': {
-      const account = (state.accounts || []).find((item) => item.id === id);
-      if (account) confirmDeleteAccount(account);
+      const account = state.account;
+      if (account && (!id || account.id === id)) confirmDeleteAccount(account);
       break;
     }
     case 'download-current': {
@@ -544,7 +572,25 @@ async function handleAction(el) {
     case 'close-video': closeVideo(); break;
     case 'lyrics-seek': {
       const start = Number(el.dataset.start);
-      if (Number.isFinite(start) && state.np.lyrics && state.np.lyrics.data && state.np.lyrics.data.hasTimestamps) seekTo(start / 1000);
+      if (Number.isFinite(start) && state.np.lyrics && state.np.lyrics.data && state.np.lyrics.data.hasTimestamps) seekToLyric(start);
+      break;
+    }
+    case 'lyrics-offset': changeLyricOffset(Number(el.dataset.delta) || 0); break;
+    case 'toggle-lyrics-follow': toggleLyricsFollow(); break;
+
+    // Jams
+    case 'jam-host': await hostJam(); break;
+    case 'jam-leave': await leaveJam(); break;
+    case 'jam-end': await endJam(); break;
+    case 'jam-copy': {
+      const code = el.dataset.code || state.jam.code || '';
+      if (code) await copyText(code, 'Jam code copied');
+      break;
+    }
+    case 'jam-move': {
+      const from = Number(el.dataset.from);
+      const to = Number(el.dataset.to);
+      if (Number.isInteger(from) && Number.isInteger(to)) await moveQueue(from, to);
       break;
     }
     case 'queue-play': {
@@ -655,6 +701,24 @@ function bindEvents() {
   if (bound) return;
   bound = true;
 
+  window.addEventListener('musify:auth-required', () => {
+    if (els.authGate && !els.authGate.classList.contains('hidden')) return;
+    try { els.audio.pause(); } catch { /* ignore */ }
+    closeMenu();
+    closeModal();
+    closeNp();
+    closeVideo();
+    state.ready = false;
+    showAuthGate('login', { notice: 'Your session ended. Sign in again.' });
+  });
+
+  // Mobile view is locked: block pinch-zoom and gesture zoom.
+  document.addEventListener('gesturestart', (event) => event.preventDefault());
+  document.addEventListener('gesturechange', (event) => event.preventDefault());
+  document.addEventListener('touchmove', (event) => {
+    if (event.touches && event.touches.length > 1) event.preventDefault();
+  }, { passive: false });
+
   document.addEventListener('click', async (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
@@ -698,12 +762,19 @@ function bindEvents() {
     } else if (form.id === 'playlist-form') {
       event.preventDefault();
       await savePlaylistForm(form);
-    } else if (form.id === 'account-form') {
+    } else if (form.id === 'auth-form') {
       event.preventDefault();
-      await createAccount(form);
+      await handleAuthForm(form);
+    } else if (form.id === 'account-password-form') {
+      event.preventDefault();
+      await changeAccountPassword(form);
     } else if (form.id === 'account-rename-form') {
       event.preventDefault();
       await renameAccount(form);
+    } else if (form.id === 'jam-join-form') {
+      event.preventDefault();
+      const input = $('#jam-code-input');
+      await joinJam(input ? input.value : '');
     }
   });
 
@@ -858,25 +929,13 @@ async function boot() {
     try { history.replaceState(null, '', '#/home'); } catch { /* ignore */ }
   }
   try {
-    const accountData = await apiFetch('/api/accounts');
-    const accounts = accountData.accounts || [];
-    if (!accounts.length) throw new Error('No profile is available.');
-    state.accounts = accounts;
-    const stored = storedAccountId();
-    const picked = accounts.find((account) => account.id === stored)
-      || accounts.find((account) => account.id === accountData.defaultId)
-      || accounts[0];
-    state.account = picked;
-    rememberAccount(picked.id);
-    refreshAccountUI();
-    const [library, savedPlayer, downloadsData] = await Promise.all([
-      apiFetch('/api/library'), apiFetch('/api/state'), apiFetch('/api/downloads'),
-    ]);
-    setLibrary(library, { notify: false });
-    setDownloads(downloadsData.downloads || [], { notify: false });
-    restorePlayer(savedPlayer);
-    state.ready = true;
-    await renderRoute();
+    const session = await apiFetch('/api/auth/session');
+    if (!session.authenticated || !session.account) {
+      state.ready = false;
+      showAuthGate('login');
+      return;
+    }
+    await startSignedIn(session.account);
   } catch (error) {
     els.view.innerHTML = `<div class="page">${emptyStateHTML({
       iconName: 'radio', title: 'Could not start Musify',

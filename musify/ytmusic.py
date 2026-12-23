@@ -19,6 +19,7 @@ from .models import (
     normalize_artists,
     normalize_playlist,
     normalize_track,
+    parse_duration,
     pick_thumbnail,
     youtube_thumbnail,
 )
@@ -415,14 +416,35 @@ class YTMusicService:
         return {"seed": video_id, "title": "Song radio", "tracks": tracks}
 
     def lyrics(self, video_id: str) -> dict[str, Any]:
-        return self._cached(("lyrics", video_id), 3600, lambda: self._load_lyrics(video_id), default=_no_lyrics())
+        return self._cached(("lyrics", video_id), 3600, lambda: self._load_lyrics(video_id), default=_no_lyrics(video_id))
+
+    def track_brief(self, video_id: str) -> dict[str, Any] | None:
+        """Small title/artist/duration record used by the lyrics fallback."""
+        def load() -> dict[str, Any] | None:
+            client = self._yt()
+            watch = client.get_watch_playlist(video_id, limit=1) or {}
+            tracks = watch.get("tracks") or []
+            if not tracks or not isinstance(tracks[0], dict):
+                return None
+            item = tracks[0]
+            artists = normalize_artists(item.get("artists") or item.get("author"))
+            return {
+                "id": video_id,
+                "title": str(item.get("title") or ""),
+                "artist": artist_line(artists),
+                "artists": artists,
+                "duration": parse_duration(item.get("length") or item.get("duration")),
+            }
+
+        value = self._cached(("track_brief", video_id), 3600, load, default=None)
+        return value if isinstance(value, dict) else None
 
     def _load_lyrics(self, video_id: str) -> dict[str, Any]:
         client = self._yt()
         watch = client.get_watch_playlist(video_id, limit=1) or {}
         browse_id = watch.get("lyrics")
         if not browse_id:
-            return _no_lyrics()
+            return _no_lyrics(video_id)
         data: Any = None
         try:
             data = client.get_lyrics(browse_id, timestamps=True)
@@ -432,11 +454,12 @@ class YTMusicService:
             try:
                 data = client.get_lyrics(browse_id)
             except Exception:
-                return _no_lyrics()
+                return _no_lyrics(video_id)
         if not data:
-            return _no_lyrics()
+            return _no_lyrics(video_id)
         raw_lines = data.get("lyrics")
-        has_timestamps = bool(data.get("hasTimestamps"))
+        raw_has = data.get("hasTimestamps")
+        has_timestamps = raw_has is True or str(raw_has).strip().lower() in ("true", "1", "yes")
         lines: list[dict[str, Any]] = []
         if isinstance(raw_lines, str):
             lines = [{"text": line, "start": None, "end": None} for line in raw_lines.splitlines()]
@@ -444,31 +467,47 @@ class YTMusicService:
             for line in raw_lines:
                 if isinstance(line, dict):
                     text = str(line.get("text") or "")
-                    if has_timestamps and "start_time" in line:
-                        lines.append({
-                            "text": text,
-                            "start": int(line.get("start_time") or 0),
-                            "end": int(line.get("end_time") or 0),
-                        })
-                    else:
-                        lines.append({"text": text, "start": None, "end": None})
+                    start = line.get("start_time")
+                    end = line.get("end_time")
                 elif isinstance(line, str):
-                    lines.append({"text": line, "start": None, "end": None})
-                elif hasattr(line, "text"):
+                    text, start, end = line, None, None
+                else:
                     # ytmusicapi returns a LyricLine dataclass for timed lyrics.
+                    text = str(getattr(line, "text", "") or "")
                     start = getattr(line, "start_time", None)
-                    lines.append({
-                        "text": str(getattr(line, "text", "")),
-                        "start": int(start) if has_timestamps and start is not None else None,
-                        "end": int(getattr(line, "end_time", 0) or 0) if has_timestamps else None,
-                    })
+                    end = getattr(line, "end_time", None)
+                if has_timestamps and start is not None:
+                    try:
+                        start_ms = int(float(start))
+                    except (TypeError, ValueError):
+                        start_ms = None
+                    try:
+                        end_ms = int(float(end)) if end is not None else None
+                    except (TypeError, ValueError):
+                        end_ms = None
+                    if start_ms is not None:
+                        if end_ms is not None and end_ms <= start_ms:
+                            end_ms = None
+                        lines.append({"text": text, "start": start_ms, "end": end_ms})
+                        continue
+                lines.append({"text": text, "start": None, "end": None})
         if not lines:
-            return _no_lyrics()
+            return _no_lyrics(video_id)
+        timed = sorted((line for line in lines if line["start"] is not None), key=lambda line: line["start"])
+        for index, line in enumerate(timed):
+            if line["end"] is None:
+                line["end"] = timed[index + 1]["start"] if index + 1 < len(timed) else None
+        source = str(data.get("source") or "YouTube Music").strip()
+        if source.lower().startswith("source:"):
+            source = source.split(":", 1)[1].strip() or "YouTube Music"
+        has_synced = has_timestamps and any(line["start"] is not None for line in lines)
         return {
             "videoId": video_id,
             "lines": lines,
-            "source": str(data.get("source") or "YouTube Music"),
-            "hasTimestamps": has_timestamps and any(line["start"] is not None for line in lines),
+            "plain": "\n".join(str(line.get("text") or "") for line in lines) if not has_synced else "",
+            "source": source,
+            "provider": "youtube",
+            "hasTimestamps": has_synced,
         }
 
 
@@ -481,8 +520,15 @@ def _bucket(result_type: str) -> str | None:
     }.get(result_type)
 
 
-def _no_lyrics() -> dict[str, Any]:
-    return {"lines": [], "source": None, "hasTimestamps": False}
+def _no_lyrics(video_id: str = "") -> dict[str, Any]:
+    return {
+        "videoId": video_id,
+        "lines": [],
+        "plain": "",
+        "source": None,
+        "provider": None,
+        "hasTimestamps": False,
+    }
 
 
 def _require(value: Any) -> Any:

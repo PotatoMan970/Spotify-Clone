@@ -3,12 +3,14 @@
 
 import {
   $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI,
-  refreshDownloadUI, accountHeaders, apiFetch, toast, navigate, typeLabel, artContents,
+  refreshDownloadUI, accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents,
 } from './core.js';
 
 const audio = els.audio;
 const p = state.player;
 let persistTimer = null;
+let jamPlayAttemptAt = 0;
+const LYRIC_OFFSET_PREFIX = 'musify.lyrics.offset.';
 
 // Make iOS treat this as music: plays with the silent switch and in the background.
 audio.setAttribute('playsinline', '');
@@ -103,7 +105,7 @@ function snapshot() {
 }
 
 export async function persistStateNow(keepalive = false) {
-  if (!state.ready) return;
+  if (!state.ready || state.jam.active) return;
   clearTimeout(persistTimer);
   persistTimer = null;
   try {
@@ -114,13 +116,13 @@ export async function persistStateNow(keepalive = false) {
 }
 
 export function persistStateSoon() {
-  if (!state.ready) return;
+  if (!state.ready || state.jam.active) return;
   clearTimeout(persistTimer);
   persistTimer = setTimeout(() => persistStateNow(), 700);
 }
 
 // ── Audio loading and events ────────────────────────────────────────────────
-function attemptPlay() {
+function attemptPlay(silent = false) {
   const result = audio.play();
   if (!result || typeof result.catch !== 'function') return;
   result.catch((error) => {
@@ -128,6 +130,7 @@ function attemptPlay() {
     p.playing = false;
     p.loading = false;
     updatePlayerUI();
+    if (silent) return;
     if (error && error.name === 'NotAllowedError') toast('Tap play to start listening.', '', 'play');
     else toast('Playback could not start. Tap play to try again.', 'error');
   });
@@ -142,7 +145,7 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true) {
   p.loadedId = track.id;
   p.duration = Number(track.duration) || 0;
   p.currentTime = Math.max(0, Number(startAt) || 0);
-  p.pendingSeek = autoplay ? p.currentTime : 0;
+  p.pendingSeek = p.currentTime;
   p.playing = false;
   p.loading = autoplay;
   p.source = p.source || { type: 'track', id: track.id, title: track.title };
@@ -150,6 +153,7 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true) {
   p.lyrics = null;
   state.np.lyrics = null;
   state.np.lyricIndex = -1;
+  state.np.lyricsOffset = 0;
   audio.pause();
   const params = new URLSearchParams();
   const accountId = state.account && state.account.id;
@@ -161,7 +165,7 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true) {
   if (autoplay) attemptPlay();
   updatePlayerUI();
   updateCurrentRows();
-  if (autoplay && !isRetry) recordRecent(track);
+  if (autoplay && !isRetry && !(state.jam.active && state.jam.role !== 'owner')) recordRecent(track);
   if (state.np.open) {
     if (state.np.tab === 'lyrics') loadLyrics(track.id);
     else renderNpTab();
@@ -226,6 +230,10 @@ audio.addEventListener('timeupdate', () => {
 });
 
 audio.addEventListener('ended', () => {
+  if (state.jam.active) {
+    if (state.jam.role === 'owner') jamOwnerAction('next');
+    return;
+  }
   const [target, replay] = nextIndexFor(true);
   if (replay) {
     if (p.loadedId !== currentTrack()?.id) loadTrack(p.index, true, { startAt: 0 });
@@ -259,8 +267,163 @@ audio.addEventListener('error', () => {
   toast(`Could not play "${cur.title}". Try the next song.`, 'error');
 });
 
+// ── Jam synchronization ─────────────────────────────────────────────────────
+function jamSource(jam) {
+  return { type: 'jam', id: jam.code, title: `Jam ${jam.code}` };
+}
+
+export function capturePlayerSnapshot() {
+  try { return JSON.parse(JSON.stringify(snapshot())); } catch { return null; }
+}
+
+export function expectedJamPosition() {
+  const playback = state.jam.playback;
+  if (!playback) return 0;
+  let pos = Number(playback.position) || 0;
+  if (playback.playing) pos += Math.max(0, Date.now() - playback.at) / 1000;
+  const duration = Number(playback.duration) || 0;
+  if (duration > 0) pos = Math.min(pos, duration);
+  return Math.max(0, pos);
+}
+
+async function jamOwnerAction(action, body = null) {
+  if (!state.jam.active) return null;
+  try {
+    const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/${action}`, {
+      method: 'POST', body: body === null ? {} : body,
+    });
+    if (data && data.jam) applyJamPlayback(data.jam);
+    return data;
+  } catch (error) {
+    toast(error.message || 'The jam action failed.', 'error');
+    return null;
+  }
+}
+
+export function applyJamPlayback(jam) {
+  if (!jam) return;
+  state.jam.state = jam;
+  if (jam.you && jam.you.role) state.jam.role = jam.you.role;
+  if (typeof jam.revision === 'number') state.jam.lastRevision = jam.revision;
+  const now = Date.now();
+  state.jam.playback = {
+    position: Number(jam.position) || 0,
+    duration: Number(jam.duration) || 0,
+    at: now,
+    playing: !!jam.playing,
+  };
+  const tracks = (Array.isArray(jam.queue) ? jam.queue : [])
+    .filter((track) => track && track.id)
+    .map((track) => rememberTrack({ ...track }));
+  const source = jamSource(jam);
+  if (!tracks.length || !(jam.index >= 0 && jam.index < tracks.length)) {
+    const hadSomething = p.queue.length || p.loadedId || p.playing;
+    p.queue = []; p.index = -1; p.order = []; p.shuffle = false; p.repeat = 'off';
+    p.source = source; p.currentTime = 0; p.position = 0; p.duration = 0;
+    p.loadedId = null; p.playing = false; p.loading = false; p.pendingSeek = 0; p.errorRetries = 0;
+    state.np.lyrics = null; state.np.lyricIndex = -1; state.np.radio = null;
+    if (hadSomething) {
+      try { audio.pause(); } catch { /* not loaded yet */ }
+      audio.removeAttribute('src');
+      audio.load();
+      els.app.classList.remove('is-playing');
+    }
+    updatePlayerUI();
+    updateCurrentRows();
+    if (state.np.open) renderNpTab();
+    window.dispatchEvent(new CustomEvent('musify:jam-change'));
+    return;
+  }
+  const target = jam.index;
+  const targetTrack = tracks[target];
+  const sameQueue = p.queue.length === tracks.length && p.queue.every((track, i) => track.id === tracks[i].id);
+  if (!sameQueue) {
+    p.queue = tracks;
+    p.order = tracks.map((_, i) => i);
+    p.index = target;
+  } else {
+    p.index = target;
+    if (p.order.length !== tracks.length) p.order = tracks.map((_, i) => i);
+  }
+  p.shuffle = false;
+  p.repeat = 'off';
+  p.source = source;
+  state.np.radio = null;
+  const expected = expectedJamPosition();
+  if (p.loadedId !== targetTrack.id) {
+    startAudio(target, expected, false, !!jam.playing);
+  } else {
+    const curTrack = currentTrack();
+    if (curTrack && curTrack.id === targetTrack.id) {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) p.duration = audio.duration;
+      const duration = p.duration || Number(targetTrack.duration) || 0;
+      const clamped = duration > 0 ? Math.min(expected, Math.max(0, duration - 0.05)) : expected;
+      if (audio.readyState < 1) {
+        p.pendingSeek = clamped;
+        p.currentTime = clamped;
+      } else {
+        const drift = Math.abs((audio.currentTime || 0) - clamped);
+        if (drift > 0.75) {
+          try { audio.currentTime = clamped; } catch { p.pendingSeek = clamped; }
+          p.currentTime = clamped;
+        }
+      }
+      if (jam.playing) {
+        if (audio.paused && !audio.ended && now - jamPlayAttemptAt > 2000) {
+          jamPlayAttemptAt = now;
+          attemptPlay(true);
+        }
+      } else {
+        p.playing = false;
+        p.loading = false;
+        if (!audio.paused) audio.pause();
+      }
+    }
+  }
+  updatePlayerUI();
+  updateCurrentRows();
+  if (state.np.open) {
+    if (state.np.tab === 'queue') renderNpTab();
+  }
+  window.dispatchEvent(new CustomEvent('musify:jam-change'));
+}
+
 // ── Transport ───────────────────────────────────────────────────────────────
 export function togglePlay() {
+  if (state.jam.active) {
+    const jam = state.jam.state;
+    if (!jam || !jam.queue || !jam.queue.length) {
+      toast('The jam queue is empty. Add a song first.', '', 'queue');
+      return;
+    }
+    if (state.jam.role !== 'owner') {
+      if (jam.playing) {
+        if (audio.paused) {
+          const cur = currentTrack();
+          const expected = expectedJamPosition();
+          if (cur && p.loadedId !== cur.id) {
+            loadTrack(p.index, true, { startAt: expected });
+          } else {
+            const duration = currentDuration();
+            const target = duration > 0 ? Math.min(expected, Math.max(0, duration - 0.05)) : expected;
+            try { audio.currentTime = target; } catch { /* ignore */ }
+            p.currentTime = target;
+            p.loading = true;
+            updatePlayerUI();
+            attemptPlay();
+          }
+        } else {
+          toast('Only the jam owner can pause playback.', '', 'user', 1800);
+        }
+      } else {
+        toast('Only the jam owner can start playback.', '', 'user', 1800);
+      }
+      return;
+    }
+    const position = p.loadedId === currentTrack()?.id ? (audio.currentTime || p.currentTime || 0) : expectedJamPosition();
+    jamOwnerAction(jam.playing ? 'pause' : 'play', { position });
+    return;
+  }
   const cur = currentTrack();
   if (p.playing) { audio.pause(); return; }
   if (!cur) {
@@ -282,6 +445,14 @@ export function togglePlay() {
 }
 
 export function nextTrack(auto = false) {
+  if (state.jam.active) {
+    if (state.jam.role !== 'owner') {
+      if (!auto) toast('Only the jam owner can change the song.', '', 'user', 1800);
+      return false;
+    }
+    jamOwnerAction('next');
+    return true;
+  }
   const cur = currentTrack();
   if (!cur) return false;
   const [target, replay] = nextIndexFor(auto);
@@ -301,6 +472,14 @@ export function nextTrack(auto = false) {
 }
 
 export function prevTrack() {
+  if (state.jam.active) {
+    if (state.jam.role !== 'owner') {
+      toast('Only the jam owner can change the song.', '', 'user', 1800);
+      return;
+    }
+    jamOwnerAction('prev');
+    return;
+  }
   const cur = currentTrack();
   if (!cur) return;
   if ((p.loadedId === cur.id ? audio.currentTime : p.currentTime) > 3.5) { seekTo(0); return; }
@@ -314,6 +493,10 @@ export function prevTrack() {
 }
 
 export function toggleShuffle() {
+  if (state.jam.active) {
+    toast('Shuffle is not available in a jam.', '', 'user', 1800);
+    return;
+  }
   p.shuffle = !p.shuffle;
   buildOrder();
   updatePlayerUI();
@@ -323,6 +506,10 @@ export function toggleShuffle() {
 }
 
 export function cycleRepeat() {
+  if (state.jam.active) {
+    toast('Repeat is not available in a jam.', '', 'user', 1800);
+    return;
+  }
   p.repeat = { off: 'all', all: 'one', one: 'off' }[p.repeat] || 'off';
   updatePlayerUI();
   persistStateSoon();
@@ -335,6 +522,14 @@ export function seekTo(seconds) {
   let target = Math.max(0, Number(seconds) || 0);
   const duration = Number.isFinite(p.duration) && p.duration > 0 ? p.duration : 0;
   if (duration && target > duration) target = Math.max(0, duration - 0.05);
+  if (state.jam.active) {
+    if (state.jam.role !== 'owner') {
+      toast('Only the jam owner can seek.', '', 'user', 1800);
+      return;
+    }
+    jamOwnerAction('seek', { position: target });
+    return;
+  }
   if (p.loadedId !== cur.id) {
     loadTrack(p.index, true, { startAt: target });
     return;
@@ -370,12 +565,38 @@ export function toggleMute() {
 }
 
 // ── Queue commands ──────────────────────────────────────────────────────────
-export function playQueue(tracks, startIndex = 0, source = null, { shuffle = null, autoplay = true } = {}) {
+export async function playQueue(tracks, startIndex = 0, source = null, { shuffle = null, autoplay = true } = {}) {
   const clean = (tracks || []).filter((track) => track && track.id).map(rememberTrack);
   if (!clean.length) { toast('No playable songs here.'); return false; }
+  const start = Math.max(0, Math.min(clean.length - 1, Number(startIndex) || 0));
+  if (state.jam.active) {
+    if (state.jam.role === 'owner') {
+      try {
+        const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue/replace`, {
+          method: 'POST', body: { tracks: clean, index: start, playing: !!autoplay, position: 0 },
+        });
+        if (data && data.jam) applyJamPlayback(data.jam);
+        toast(clean.length === 1 ? `Playing "${clean[0].title || 'song'}" for the jam` : `Playing ${clean.length} songs for the jam`, '', 'play', 1600);
+        return true;
+      } catch (error) {
+        toast(error.message || 'Could not update the jam queue.', 'error');
+        return false;
+      }
+    }
+    try {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue`, {
+        method: 'POST', body: { tracks: clean },
+      });
+      if (data && data.jam) applyJamPlayback(data.jam);
+      toast(clean.length === 1 ? `Added "${clean[0].title || 'song'}" to the jam queue` : `Added ${clean.length} songs to the jam queue`, '', 'queue');
+      return true;
+    } catch (error) {
+      toast(error.message || 'Could not add to the jam queue.', 'error');
+      return false;
+    }
+  }
   if (shuffle === true) p.shuffle = true;
   if (shuffle === false) p.shuffle = false;
-  const start = Math.max(0, Math.min(clean.length - 1, Number(startIndex) || 0));
   p.queue = clean;
   p.index = start;
   p.source = source || { type: 'collection', id: '', title: 'Queue' };
@@ -386,16 +607,40 @@ export function playQueue(tracks, startIndex = 0, source = null, { shuffle = nul
   return true;
 }
 
-export function playAtIndex(index) {
+export async function playAtIndex(index) {
+  if (state.jam.active) {
+    if (state.jam.role !== 'owner') {
+      toast('Only the jam owner can change the playing song.', '', 'user', 1800);
+      return;
+    }
+    await jamOwnerAction('jump', { index, playing: true });
+    if (state.np.open && state.np.tab !== 'lyrics') renderNpTab();
+    return;
+  }
   if (!(index >= 0 && index < p.queue.length)) return;
   if (state.video.open) closeVideo();
   startAudio(index, 0, false, true);
   if (state.np.open && state.np.tab !== 'lyrics') renderNpTab();
 }
 
-export function addToQueue(track, nextUp = false) {
+export async function addToQueue(track, nextUp = false) {
   if (!track || !track.id) return;
   rememberTrack(track);
+  if (state.jam.active) {
+    const body = { track };
+    const jam = state.jam.state;
+    if (nextUp && jam && Array.isArray(jam.queue) && jam.queue.length && jam.index >= 0) {
+      body.index = Math.min(jam.queue.length, jam.index + 1);
+    }
+    try {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue`, { method: 'POST', body });
+      if (data && data.jam) applyJamPlayback(data.jam);
+      toast(nextUp ? `"${track.title}" will play next in the jam` : `Added "${track.title}" to the jam queue`, '', 'queue');
+    } catch (error) {
+      toast(error.message || 'Could not add to the jam queue.', 'error');
+    }
+    return;
+  }
   if (!p.queue.length) {
     playQueue([track], 0, { type: 'track', id: track.id, title: track.title });
     toast(nextUp ? 'Playing next' : 'Playing', '', 'play', 1400);
@@ -414,8 +659,19 @@ export function addToQueue(track, nextUp = false) {
   toast(nextUp ? `"${track.title}" will play next` : `Added "${track.title}" to queue`, '', 'queue');
 }
 
-export function removeQueueIndex(index) {
+export async function removeQueueIndex(index) {
   if (!(index >= 0 && index < p.queue.length)) return;
+  if (state.jam.active) {
+    try {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue/remove`, {
+        method: 'POST', body: { index },
+      });
+      if (data && data.jam) applyJamPlayback(data.jam);
+    } catch (error) {
+      toast(error.message || 'Could not remove the song.', 'error');
+    }
+    return;
+  }
   const wasCurrent = index === p.index;
   const wasPlaying = p.playing;
   p.queue.splice(index, 1);
@@ -452,7 +708,23 @@ export function removeQueueIndex(index) {
   if (state.np.open && state.np.tab === 'queue') renderNpTab();
 }
 
-export function clearQueue() {
+export async function clearQueue() {
+  if (state.jam.active) {
+    if (state.jam.role !== 'owner') {
+      toast('Only the jam owner can clear the queue.', '', 'user', 1800);
+      return;
+    }
+    try {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue/replace`, {
+        method: 'POST', body: { tracks: [], index: 0, playing: false, position: 0 },
+      });
+      if (data && data.jam) applyJamPlayback(data.jam);
+      toast('Jam queue cleared', '', 'trash', 1500);
+    } catch (error) {
+      toast(error.message || 'Could not clear the jam queue.', 'error');
+    }
+    return;
+  }
   p.queue = []; p.index = -1; p.order = []; p.source = null; p.loadedId = null;
   p.playing = false; p.loading = false; p.currentTime = 0; p.duration = 0;
   state.np.radio = null;
@@ -461,9 +733,21 @@ export function clearQueue() {
   toast('Queue cleared', '', 'trash', 1500);
 }
 
-export function moveQueue(fromIndex, toIndex) {
-  if (p.shuffle) return false;
+export async function moveQueue(fromIndex, toIndex) {
   if (!(fromIndex >= 0 && fromIndex < p.queue.length && toIndex >= 0 && toIndex < p.queue.length) || fromIndex === toIndex) return false;
+  if (state.jam.active) {
+    try {
+      const data = await jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/queue/move`, {
+        method: 'POST', body: { from: fromIndex, to: toIndex },
+      });
+      if (data && data.jam) applyJamPlayback(data.jam);
+      return true;
+    } catch (error) {
+      toast(error.message || 'Could not reorder the jam queue.', 'error');
+      return false;
+    }
+  }
+  if (p.shuffle) return false;
   if (fromIndex === p.index || toIndex === p.index) return false; // current song stays put
   const [moved] = p.queue.splice(fromIndex, 1);
   p.queue.splice(toIndex, 0, moved);
@@ -673,6 +957,24 @@ export function setNpTab(tab) {
   if (tab === 'lyrics' && currentTrack()) loadLyrics(currentTrack().id);
 }
 
+function loadLyricOffset(id) {
+  try {
+    const raw = localStorage.getItem(`${LYRIC_OFFSET_PREFIX}${id}`);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(-30000, Math.min(30000, Math.round(value)));
+  } catch { return 0; }
+}
+
+function saveLyricOffset(id, value) {
+  try { localStorage.setItem(`${LYRIC_OFFSET_PREFIX}${id}`, String(Math.round(value))); } catch { /* ignore */ }
+}
+
+function formatLyricOffset(ms) {
+  const value = Number(ms) || 0;
+  return `${value > 0 ? '+' : ''}${(value / 1000).toFixed(1)}s`;
+}
+
 export async function loadLyrics(id, force = false) {
   if (!id) return;
   const existing = state.np.lyrics;
@@ -681,11 +983,20 @@ export async function loadLyrics(id, force = false) {
     return;
   }
   const seq = ++state.np.lyricsSeq;
+  state.np.lyricsOffset = loadLyricOffset(id);
   state.np.lyrics = { id, loading: true, data: null, error: null };
   state.np.lyricIndex = -1;
   if (state.np.open && state.np.tab === 'lyrics') renderNpTab();
+  const track = currentTrack();
+  const params = new URLSearchParams();
+  if (track && track.id === id) {
+    if (track.title) params.set('title', track.title);
+    if (track.artist) params.set('artist', track.artist);
+    if (track.duration) params.set('duration', String(track.duration));
+  }
+  const suffix = params.toString();
   try {
-    const data = await apiFetch(`/api/lyrics/${encodeURIComponent(id)}`);
+    const data = await apiFetch(`/api/lyrics/${encodeURIComponent(id)}${suffix ? `?${suffix}` : ''}`);
     if (seq !== state.np.lyricsSeq) return;
     state.np.lyrics = { id, loading: false, data, error: null };
   } catch (error) {
@@ -698,12 +1009,48 @@ export async function loadLyrics(id, force = false) {
   }
 }
 
+export function changeLyricOffset(delta) {
+  const lyrics = state.np.lyrics;
+  if (!lyrics || !lyrics.data || !lyrics.data.hasTimestamps) return;
+  const current = Number(state.np.lyricsOffset) || 0;
+  const next = Math.max(-30000, Math.min(30000, Math.round(current + (Number(delta) || 0))));
+  if (next === current) return;
+  state.np.lyricsOffset = next;
+  if (lyrics.id) saveLyricOffset(lyrics.id, next);
+  state.np.lyricIndex = -1;
+  if (state.np.open && state.np.tab === 'lyrics') {
+    const top = els.npTabBody ? els.npTabBody.scrollTop : 0;
+    renderNpTab();
+    if (els.npTabBody && !state.np.lyricsFollow) els.npTabBody.scrollTop = top;
+  }
+  highlightLyrics();
+}
+
+export function toggleLyricsFollow() {
+  state.np.lyricsFollow = !state.np.lyricsFollow;
+  state.np.lyricIndex = -1;
+  if (state.np.open && state.np.tab === 'lyrics') {
+    const top = els.npTabBody ? els.npTabBody.scrollTop : 0;
+    renderNpTab();
+    if (!state.np.lyricsFollow && els.npTabBody) els.npTabBody.scrollTop = top;
+  }
+  highlightLyrics();
+}
+
+export function seekToLyric(startMs) {
+  const offset = Number(state.np.lyricsOffset) || 0;
+  const target = Math.max(0, (Number(startMs) || 0) + offset) / 1000;
+  state.np.lyricsFollow = true;
+  seekTo(target);
+}
+
 function highlightLyrics() {
   if (!state.np.open || state.np.tab !== 'lyrics') return;
   const lyrics = state.np.lyrics;
   if (!lyrics || !lyrics.data || !lyrics.data.hasTimestamps) return;
   const lines = lyrics.data.lines || [];
-  const ms = (currentTrack() && p.loadedId === currentTrack().id ? p.currentTime : 0) * 1000;
+  const positionMs = (currentTrack() && p.loadedId === currentTrack().id ? p.currentTime : 0) * 1000;
+  const ms = positionMs - (Number(state.np.lyricsOffset) || 0);
   let index = -1;
   for (let i = 0; i < lines.length; i += 1) {
     const start = lines[i].start;
@@ -714,7 +1061,7 @@ function highlightLyrics() {
   state.np.lyricIndex = index;
   const nodes = $$('.lyrics-line', els.npTabBody);
   nodes.forEach((node, i) => node.classList.toggle('active', i === index));
-  if (index >= 0 && nodes[index]) {
+  if (index >= 0 && nodes[index] && state.np.lyricsFollow) {
     try { nodes[index].scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { /* ignore */ }
   }
 }
@@ -751,24 +1098,52 @@ function lyricsHTML(track) {
   if (lyrics.error) return `<div class="lyrics-message">${esc(lyrics.error)}</div>`;
   const data = lyrics.data || {};
   const lines = data.lines || [];
-  if (!lines.length) return '<div class="lyrics-message">YouTube Music has no lyrics for this song yet.</div>';
+  if (!lines.length) return '<div class="lyrics-message">No lyrics found for this song yet.</div>';
+  const synced = !!data.hasTimestamps;
   const body = lines.map((line, i) => {
     const text = line.text ? esc(line.text) : '&nbsp;';
     const start = line.start === null || line.start === undefined ? '' : line.start;
-    const clickable = start !== '' ? ` data-action="lyrics-seek" data-start="${Number(start) || 0}"` : '';
-    const placeholder = start === '' ? ' placeholder' : '';
+    const clickable = start !== '' && synced ? ` data-action="lyrics-seek" data-start="${Number(start) || 0}"` : '';
+    const placeholder = start === '' || !synced ? ' placeholder' : '';
     return `<p class="lyrics-line${placeholder}" data-index="${i}"${clickable}>${text}</p>`;
   }).join('');
-  return `<div class="lyrics-box">${body}</div><div class="lyrics-source">${esc(data.source || 'Lyrics from YouTube Music')}${data.hasTimestamps ? ' · Synced' : ''}</div>`;
+  const offset = Number(state.np.lyricsOffset) || 0;
+  const follow = state.np.lyricsFollow !== false;
+  const controls = synced ? `<div class="lyrics-controls">
+      <button class="lyrics-tool-btn js-lyrics-follow${follow ? ' is-active' : ''}" type="button" data-action="toggle-lyrics-follow" aria-pressed="${follow}" title="${follow ? 'Auto-scroll is on' : 'Auto-scroll is off'}">${icon('queue')}<span>${follow ? 'Follow' : 'Follow off'}</span></button>
+      <span class="lyrics-offset" aria-label="Lyrics delay">
+        <button class="lyrics-tool-btn" type="button" data-action="lyrics-offset" data-delta="-500" aria-label="Show lyrics 0.5 seconds earlier" title="Lyric earlier">−</button>
+        <span class="lyrics-offset-label" title="Lyrics delay">${formatLyricOffset(offset)}</span>
+        <button class="lyrics-tool-btn" type="button" data-action="lyrics-offset" data-delta="500" aria-label="Show lyrics 0.5 seconds later" title="Lyric later">+</button>
+      </span>
+    </div>` : '';
+  return `<div class="lyrics-tools"><div class="lyrics-source">${esc(data.source || 'Lyrics')}${synced ? ' · Synced' : ' · Plain text'}</div>${controls}</div><div class="lyrics-box">${body}</div>`;
 }
 
 function queueHTML() {
   const entries = queueEntries();
   const upcomingCount = Math.max(0, entries.length - 1);
+  const jam = state.jam.active ? state.jam.state : null;
   if (!entries.length) {
+    if (jam) return '<div class="lyrics-message">The jam queue is empty. Add songs from a playlist, album or search.</div>';
     return `<div class="lyrics-message">The queue is empty. Play a song, an album or a playlist and it will show up here.</div>`;
   }
   const rows = entries.map((entry, pos) => queueRowHTML(entry, pos + 1)).join('');
+  if (jam) {
+    const owner = state.jam.role === 'owner';
+    const actions = owner
+      ? `<button class="pill-btn" type="button" data-action="clear-queue">${icon('trash')}<span>Clear</span></button>`
+      : '';
+    const note = owner
+      ? 'Everyone in the jam can add and reorder songs.'
+      : 'Everyone in the jam can add and reorder songs. Only the owner controls play and pause.';
+    return `<div class="np-queue-head">
+      <div><strong>Jam ${esc(jam.code || state.jam.code)}</strong> · ${plural(upcomingCount, 'song').replace('songs', 'up next').replace('song', 'up next')}</div>
+      <div class="np-queue-actions">${actions}</div>
+    </div>
+    <div class="queue-list" id="queue-list">${rows}</div>
+    <div class="lyrics-source">${esc(note)}</div>`;
+  }
   return `<div class="np-queue-head">
       <div><strong>Queue</strong> · ${plural(upcomingCount, 'song').replace('songs', 'up next').replace('song', 'up next')}</div>
       <div class="np-queue-actions">
@@ -880,6 +1255,27 @@ export function closeVideo() {
   }
 }
 
+// ── Lyrics auto-scroll pause on manual browse ───────────────────────────────
+function pauseLyricsFollow() {
+  if (!state.np.open || state.np.tab !== 'lyrics') return;
+  if (!state.np.lyrics || !state.np.lyrics.data || !state.np.lyrics.data.hasTimestamps) return;
+  if (!state.np.lyricsFollow) return;
+  state.np.lyricsFollow = false;
+  const button = els.npTabBody ? els.npTabBody.querySelector('.js-lyrics-follow') : null;
+  if (button) {
+    button.classList.remove('is-active');
+    button.setAttribute('aria-pressed', 'false');
+    button.title = 'Auto-scroll is off';
+    const label = button.querySelector('span');
+    if (label) label.textContent = 'Follow off';
+  }
+}
+
+if (els.npTabBody) {
+  els.npTabBody.addEventListener('wheel', pauseLyricsFollow, { passive: true });
+  els.npTabBody.addEventListener('touchmove', pauseLyricsFollow, { passive: true });
+}
+
 // ── Global persistence hooks ────────────────────────────────────────────────
 document.addEventListener('visibilitychange', () => {
   // Never pause when the tab/app is hidden: this is what keeps music playing
@@ -888,7 +1284,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('pagehide', () => {
-  if (!state.ready || !state.account) return;
+  if (!state.ready || !state.account || state.jam.active) return;
   clearTimeout(persistTimer);
   persistTimer = null;
   try {

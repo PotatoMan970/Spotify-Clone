@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#121212">
   <meta name="description" content="Musify - a Spotify-style music player with YouTube Music as its catalogue.">
   <meta name="mobile-web-app-capable" content="yes">
@@ -51,6 +51,7 @@
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></symbol>
     <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="i-jam" viewBox="0 0 24 24"><circle cx="9" cy="7" r="4"/><path d="M2 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/><path d="M16 3.1a4 4 0 0 1 0 7.8M22 21v-2a4 4 0 0 0-3-3.9"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
     <symbol id="i-disc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></symbol>
     <symbol id="i-music-list" viewBox="0 0 24 24"><path d="M3 6h11M3 11h8M3 16h6"/><path d="M15 16V6l6-1v10"/><circle cx="13" cy="16" r="2"/><circle cx="19" cy="15" r="2"/></symbol>
@@ -69,6 +70,7 @@
           <a class="side-link" href="#/home" data-nav="home"><svg class="ic"><use href="#i-home"/></svg><span>Home</span></a>
           <a class="side-link" href="#/search" data-nav="search"><svg class="ic"><use href="#i-search"/></svg><span>Search</span></a>
           <a class="side-link" href="#/library" data-nav="library"><svg class="ic"><use href="#i-library"/></svg><span>Your Library</span></a>
+          <a class="side-link" href="#/jam" data-nav="jam"><svg class="ic"><use href="#i-jam"/></svg><span>Jam</span></a>
         </nav>
       </div>
       <div class="side-lib">
@@ -90,7 +92,7 @@
         <div id="side-playlists" class="side-playlists" aria-label="Your playlists"></div>
         <div class="side-foot">
           <p>YouTube Music catalogue</p>
-          <p>Each profile keeps its own library and downloads.</p>
+          <p>Your account and library live on this server. Sign in on desktop and phone together.</p>
         </div>
       </div>
     </aside>
@@ -106,7 +108,7 @@
           <button class="quick-trigger desktop-only" data-action="open-quick" aria-label="Quick search">
             <svg class="ic"><use href="#i-search"/></svg><span>Search</span><kbd>Ctrl K</kbd>
           </button>
-          <button class="profile-btn" data-action="open-profile" aria-label="Profile: You. Switch profile">
+          <button class="profile-btn" data-action="open-profile" aria-label="Account: You. Open account">
             <span class="avatar">Y</span><span class="profile-name">You</span><svg class="ic profile-caret"><use href="#i-down"/></svg>
           </button>
         </div>
@@ -158,6 +160,7 @@
       <a href="#/home" data-nav="home"><svg class="ic"><use href="#i-home"/></svg><span>Home</span></a>
       <a href="#/search" data-nav="search"><svg class="ic"><use href="#i-search"/></svg><span>Search</span></a>
       <a href="#/library" data-nav="library"><svg class="ic"><use href="#i-library"/></svg><span>Library</span></a>
+      <a href="#/jam" data-nav="jam"><svg class="ic"><use href="#i-jam"/></svg><span>Jam</span></a>
     </nav>
   </div>
 
@@ -210,6 +213,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Server account sign-in gate -->
+  <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title"></div>
 
   <!-- Music video dialog (YouTube embed, switched back to audio when closed) -->
   <div id="video-modal" class="overlay-root hidden" role="dialog" aria-modal="true" aria-label="Music video">

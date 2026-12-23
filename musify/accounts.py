@@ -5,16 +5,20 @@ its own library state, play queue and downloaded songs, stored under
 ``data/accounts/<account id>/``. A small ``accounts.json`` lists the profiles.
 
 Existing single-user data in ``data/state.json`` is moved into a default
-profile named "You" the first time this module runs. No password is used:
-profiles are a household convenience, not a security boundary.
+account named "You" the first time this module runs. Accounts can have a
+password hash; sign-in sessions live in ``musify.auth``. Older accounts with
+no password can still sign in locally with just their name.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import uuid
@@ -29,6 +33,9 @@ DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_ACCOUNT_NAME = "You"
 MAX_ACCOUNTS = 20
 MAX_NAME_LENGTH = 40
+MIN_PASSWORD_LENGTH = 4
+MAX_PASSWORD_LENGTH = 128
+PBKDF2_ITERATIONS = 200_000
 
 
 def now_iso() -> str:
@@ -38,10 +45,44 @@ def now_iso() -> str:
 def clean_name(value: Any) -> str:
     name = " ".join(str(value or "").split())
     if not name:
-        raise ValueError("profile name is required")
+        raise ValueError("account name is required")
     if len(name) > MAX_NAME_LENGTH:
-        raise ValueError(f"profile name must be {MAX_NAME_LENGTH} characters or fewer")
+        raise ValueError(f"account name must be {MAX_NAME_LENGTH} characters or fewer")
     return name
+
+
+def clean_password(value: Any) -> str:
+    password = str(value or "")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"password must be at least {MIN_PASSWORD_LENGTH} characters")
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"password must be {MAX_PASSWORD_LENGTH} characters or fewer")
+    return password
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password_hash(password: str, stored: str) -> bool:
+    try:
+        scheme, iterations, salt_hex, digest_hex = stored.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iterations))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def public_account(account: dict[str, Any]) -> dict[str, Any]:
+    view = {key: copy.deepcopy(value) for key, value in account.items() if key != "passwordHash"}
+    view["hasPassword"] = bool(account.get("passwordHash"))
+    return view
 
 
 class AccountManager:
@@ -95,11 +136,15 @@ class AccountManager:
                     except ValueError:
                         name = "Profile"
                     seen.add(account_id)
-                    accounts.append({
+                    account = {
                         "id": account_id,
                         "name": name,
                         "createdAt": str(entry.get("createdAt") or now_iso()),
-                    })
+                    }
+                    stored_hash = entry.get("passwordHash")
+                    if isinstance(stored_hash, str) and stored_hash.startswith("pbkdf2_sha256$"):
+                        account["passwordHash"] = stored_hash
+                    accounts.append(account)
                 candidate = raw.get("defaultId")
                 if isinstance(candidate, str) and candidate in seen:
                     default_id = candidate
@@ -131,7 +176,7 @@ class AccountManager:
     # ── Public account operations ────────────────────────────────────────────
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [copy.deepcopy(self._accounts[account_id]) for account_id in self._order]
+            return [public_account(self._accounts[account_id]) for account_id in self._order]
 
     def default_id(self) -> str:
         with self._lock:
@@ -157,24 +202,67 @@ class AccountManager:
         with self._lock:
             if account_id not in self._accounts:
                 raise KeyError("account not found")
-            return copy.deepcopy(self._accounts[account_id])
+            return public_account(self._accounts[account_id])
 
-    def create(self, value: Any) -> dict[str, Any]:
+    def find(self, identifier: Any) -> dict[str, Any] | None:
+        """Find a public account by id or by name (case-insensitive)."""
+        text = str(identifier or "").strip()
+        if not text:
+            return None
+        with self._lock:
+            if text in self._accounts:
+                return public_account(self._accounts[text])
+            folded = text.casefold()
+            for account_id in self._order:
+                if self._accounts[account_id]["name"].casefold() == folded:
+                    return public_account(self._accounts[account_id])
+        return None
+
+    def has_password(self, account_id: str) -> bool:
+        with self._lock:
+            if account_id not in self._accounts:
+                raise KeyError("account not found")
+            return bool(self._accounts[account_id].get("passwordHash"))
+
+    def verify_password(self, account_id: str, password: Any) -> bool:
+        with self._lock:
+            if account_id not in self._accounts:
+                raise KeyError("account not found")
+            stored = self._accounts[account_id].get("passwordHash")
+            if not isinstance(stored, str) or not stored:
+                return False
+            return verify_password_hash(str(password or ""), stored)
+
+    def set_password(self, account_id: str, password: Any) -> dict[str, Any]:
+        clean = clean_password(password)
+        with self._lock:
+            if account_id not in self._accounts:
+                raise KeyError("account not found")
+            self._accounts[account_id]["passwordHash"] = hash_password(clean)
+            self._save_index_locked()
+            return public_account(self._accounts[account_id])
+
+    def create(self, value: Any, password: Any = None) -> dict[str, Any]:
         name = clean_name(value)
+        password_hash = None
+        if password is not None and str(password) != "":
+            password_hash = hash_password(clean_password(password))
         with self._lock:
             if len(self._order) >= MAX_ACCOUNTS:
-                raise ValueError(f"Musify supports at most {MAX_ACCOUNTS} profiles")
+                raise ValueError(f"Musify supports at most {MAX_ACCOUNTS} accounts")
             if any(self._accounts[account_id]["name"].casefold() == name.casefold() for account_id in self._order):
-                raise ValueError("a profile with that name already exists")
+                raise ValueError("an account with that name already exists")
             account_id = f"acc-{uuid.uuid4().hex[:10]}"
             while account_id in self._accounts:
                 account_id = f"acc-{uuid.uuid4().hex[:10]}"
-            account = {"id": account_id, "name": name, "createdAt": now_iso()}
+            account: dict[str, Any] = {"id": account_id, "name": name, "createdAt": now_iso()}
+            if password_hash:
+                account["passwordHash"] = password_hash
             self._accounts[account_id] = account
             self._order.append(account_id)
             self.account_dir(account_id).mkdir(parents=True, exist_ok=True)
             self._save_index_locked()
-            return copy.deepcopy(account)
+            return public_account(account)
 
     def rename(self, account_id: str, value: Any) -> dict[str, Any]:
         name = clean_name(value)
@@ -185,10 +273,10 @@ class AccountManager:
                 other != account_id and self._accounts[other]["name"].casefold() == name.casefold()
                 for other in self._order
             ):
-                raise ValueError("a profile with that name already exists")
+                raise ValueError("an account with that name already exists")
             self._accounts[account_id]["name"] = name
             self._save_index_locked()
-            return copy.deepcopy(self._accounts[account_id])
+            return public_account(self._accounts[account_id])
 
     def delete(self, account_id: str) -> None:
         with self._lock:

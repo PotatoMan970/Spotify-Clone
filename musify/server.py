@@ -15,6 +15,7 @@ import ssl
 import sys
 import traceback
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import __version__
 from .accounts import AccountManager
 from .audio import VIDEO_ID_RE, AudioChain, AudioError, UrllibTransport
+from .auth import COOKIE_NAME, SESSION_TTL_SECONDS, SessionManager
 from .config import Config
 from .downloads import DownloadManager
+from .jams import JamError, JamManager
+from .lyrics import LyricsService
 from .ytmusic import YTMusicService, UpstreamError
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
@@ -70,12 +74,18 @@ class Application:
         yt: Any = None,
         audio: Any = None,
         accounts: AccountManager | None = None,
+        sessions: SessionManager | None = None,
+        jams: JamManager | None = None,
+        lyrics: LyricsService | None = None,
     ):
         self.config = config or Config()
         self.accounts = accounts or AccountManager(self.config.data_dir)
+        self.sessions = sessions or SessionManager(self.accounts, self.config.data_dir / "sessions.json")
         self.downloads = DownloadManager(self.accounts.root)
         self.yt = yt or YTMusicService(country=self.config.country, language=self.config.language)
         self.audio = audio or AudioChain(cache_seconds=self.config.stream_cache_seconds)
+        self.jams = jams or JamManager()
+        self.lyrics = lyrics or LyricsService(yt=self.yt)
 
     # ── Home combines YouTube Music shelves with local data ──────────────────
     def home(self, account_id: str | None = None) -> dict[str, Any]:
@@ -143,9 +153,12 @@ class MusifyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    def _json(self, status: int, payload: Any) -> None:
+    def _json(self, status: int, payload: Any, extra: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+        headers = {"Cache-Control": "no-store"}
+        if extra:
+            headers.update(extra)
+        self._send(status, body, "application/json; charset=utf-8", headers)
 
     def _error(self, status: int, message: str) -> None:
         self._json(status, {"error": message})
@@ -173,10 +186,54 @@ class MusifyHandler(BaseHTTPRequestHandler):
         values = query.get(name)
         return values[0] if values else default
 
+    def _session_token(self) -> str:
+        """Read a session token from the CLI header, bearer header, or cookie."""
+        token = (self.headers.get("X-Musify-Session") or "").strip()
+        if token:
+            return token
+        authorization = (self.headers.get("Authorization") or "").strip()
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+            if token:
+                return token
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except CookieError:
+            return ""
+        morsel = cookie.get(COOKIE_NAME)
+        return morsel.value.strip() if morsel else ""
+
+    def _session_cookie(self, token: str = "", *, clear: bool = False) -> str:
+        parts = [
+            f"{COOKIE_NAME}={'' if clear else token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={0 if clear else SESSION_TTL_SECONDS}",
+        ]
+        if self.app.config.certfile:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _session_account(self) -> str | None:
+        token = self._session_token()
+        if not token:
+            return None
+        session = self.app.sessions.resolve(token)
+        if session is None:
+            raise ApiError(401, "your session has ended. Sign in again.")
+        return str(session.get("accountId") or "") or None
+
     def _requested_account(self) -> str | None:
-        """The account sent by the browser (header), or None for the default."""
+        """An explicit account header wins; otherwise use the sign-in session."""
         value = (self.headers.get("X-Musify-Account") or "").strip()
-        return value or None
+        if value:
+            return value
+        return self._session_account()
 
     def _library(self) -> tuple[str, Any]:
         """Resolve the request's account and return (account id, its LibraryStore)."""
@@ -185,6 +242,17 @@ class MusifyHandler(BaseHTTPRequestHandler):
             return account_id, self.app.accounts.store_for(account_id)
         except KeyError as exc:
             raise ApiError(404, "account not found") from exc
+
+    def _account_name(self) -> str:
+        try:
+            account_id, _store = self._library()
+            account = self.app.accounts.get(account_id)
+            return str(account.get("name") or "Listener")
+        except (ApiError, KeyError):
+            return "Listener"
+
+    def _jam_token(self) -> str:
+        return (self.headers.get("X-Jam-Token") or "").strip()
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
     def do_GET(self) -> None:
@@ -214,6 +282,8 @@ class MusifyHandler(BaseHTTPRequestHandler):
             else:
                 raise ApiError(405, "method not allowed")
         except ApiError as exc:
+            self._error(exc.status, exc.message)
+        except JamError as exc:
             self._error(exc.status, exc.message)
         except UpstreamError as exc:
             self._error(502, str(exc))
@@ -274,7 +344,76 @@ class MusifyHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "app": "Musify", "version": __version__, "catalogue": "YouTube Music"})
             return
 
-        # Family profiles (accounts). These do not need an account header.
+        # Server-side sign-in sessions for accounts
+        if head == "auth":
+            action = parts[1] if len(parts) == 2 else ""
+            if action == "session" and method == "GET":
+                token = self._session_token()
+                session = app.sessions.resolve(token) if token else None
+                account = None
+                if session is not None:
+                    try:
+                        account = app.accounts.get(str(session.get("accountId") or ""))
+                    except KeyError:
+                        account = None
+                if account is None:
+                    extra = {"Set-Cookie": self._session_cookie(clear=True)} if token else None
+                    self._json(200, {"authenticated": False, "account": None}, extra)
+                    return
+                self._json(200, {"authenticated": True, "account": account})
+                return
+            if action == "register" and method == "POST":
+                body = self._body()
+                password = body.get("password")
+                if not isinstance(password, str) or password == "":
+                    raise ApiError(400, "password is required")
+                account = app.accounts.create(body.get("name"), password)
+                token = app.sessions.create(account["id"])
+                self._json(201, {"authenticated": True, "account": account}, {"Set-Cookie": self._session_cookie(token)})
+                return
+            if action == "login" and method == "POST":
+                body = self._body()
+                identifier = str(body.get("name") or "").strip()
+                password = body.get("password")
+                password = password if isinstance(password, str) else ("" if password is None else str(password))
+                account = app.accounts.find(identifier)
+                if account is None:
+                    raise ApiError(401, "incorrect account name or password")
+                account_id = str(account["id"])
+                if app.accounts.has_password(account_id):
+                    if not app.accounts.verify_password(account_id, password):
+                        raise ApiError(401, "incorrect account name or password")
+                elif password:
+                    # First sign-in on an older passwordless account sets its password.
+                    account = app.accounts.set_password(account_id, password)
+                token = app.sessions.create(account_id)
+                self._json(200, {"authenticated": True, "account": account}, {"Set-Cookie": self._session_cookie(token)})
+                return
+            if action == "logout" and method == "POST":
+                token = self._session_token()
+                if token:
+                    app.sessions.delete(token)
+                self._json(200, {"ok": True}, {"Set-Cookie": self._session_cookie(clear=True)})
+                return
+            if action == "password" and method == "POST":
+                account_id = self._session_account()
+                if not account_id:
+                    raise ApiError(401, "sign in required")
+                body = self._body()
+                if app.accounts.has_password(account_id):
+                    current = body.get("currentPassword")
+                    current = current if isinstance(current, str) else ""
+                    if not app.accounts.verify_password(account_id, current):
+                        raise ApiError(403, "current password is incorrect")
+                new_password = body.get("newPassword")
+                if not isinstance(new_password, str) or new_password == "":
+                    raise ApiError(400, "new password is required")
+                account = app.accounts.set_password(account_id, new_password)
+                self._json(200, {"ok": True, "account": account})
+                return
+            raise ApiError(404, "not found")
+
+        # Accounts. These do not need an account header.
         if head == "accounts":
             if len(parts) == 1 and method == "GET":
                 payload = app.accounts.payload()
@@ -282,7 +421,8 @@ class MusifyHandler(BaseHTTPRequestHandler):
                 self._json(200, payload)
                 return
             if len(parts) == 1 and method == "POST":
-                account = app.accounts.create(self._body().get("name"))
+                body = self._body()
+                account = app.accounts.create(body.get("name"), body.get("password"))
                 payload = app.accounts.payload()
                 payload["account"] = account
                 self._json(201, payload)
@@ -297,6 +437,7 @@ class MusifyHandler(BaseHTTPRequestHandler):
                     return
                 if method == "DELETE":
                     app.accounts.delete(account_id)
+                    app.sessions.delete_for_account(account_id)
                     self._json(200, app.accounts.payload())
                     return
             raise ApiError(404, "not found")
@@ -331,8 +472,106 @@ class MusifyHandler(BaseHTTPRequestHandler):
             self._json(200, app.yt.radio(valid_id(parts[1], "video id")))
             return
         if head == "lyrics" and method == "GET" and len(parts) == 2:
-            self._json(200, app.yt.lyrics(valid_id(parts[1], "video id")))
+            video_id = valid_id(parts[1], "video id")
+            try:
+                duration = max(0, int(float(self._q(query, "duration") or 0)))
+            except ValueError:
+                duration = 0
+            result = app.lyrics.get(
+                video_id,
+                title=self._q(query, "title"),
+                artist=self._q(query, "artist"),
+                duration=duration,
+            )
+            self._json(200, result)
             return
+
+        # Jams: server-hosted synchronized listening rooms
+        if head == "jams":
+            if len(parts) == 1 and method == "POST":
+                body = self._body()
+                name = body.get("name") or self._account_name()
+                self._json(201, app.jams.create(name))
+                return
+            if len(parts) >= 2:
+                code = parts[1]
+                token = self._jam_token()
+                if len(parts) == 2 and method == "GET":
+                    self._json(200, {"jam": app.jams.state(code, token)})
+                    return
+                if len(parts) == 2 and method == "DELETE":
+                    self._json(200, app.jams.end(code, token))
+                    return
+                if len(parts) == 3:
+                    action = parts[2]
+                    if action == "join" and method == "POST":
+                        body = self._body()
+                        name = body.get("name") or self._account_name()
+                        self._json(200, app.jams.join(code, name))
+                        return
+                    if action == "leave" and method == "POST":
+                        self._json(200, app.jams.leave(code, token))
+                        return
+                    if action == "end" and method == "POST":
+                        self._json(200, app.jams.end(code, token))
+                        return
+                    if action == "queue" and method == "POST":
+                        body = self._body()
+                        tracks = body.get("tracks") if "tracks" in body else body.get("track")
+                        jam = app.jams.add_tracks(code, token, tracks, body.get("index"))
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "play" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.play(code, token, body.get("position"))
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "pause" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.pause(code, token, body.get("position"))
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "seek" and method == "POST":
+                        body = self._body()
+                        if "position" not in body:
+                            raise ApiError(400, "position is required")
+                        jam = app.jams.seek(code, token, body.get("position"))
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "next" and method == "POST":
+                        self._json(200, {"jam": app.jams.next(code, token)})
+                        return
+                    if action == "prev" and method == "POST":
+                        self._json(200, {"jam": app.jams.prev(code, token)})
+                        return
+                    if action == "jump" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.jump(code, token, body.get("index"), playing=body.get("playing", True))
+                        self._json(200, {"jam": jam})
+                        return
+                if len(parts) == 4 and parts[2] == "queue":
+                    action = parts[3]
+                    if action == "replace" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.replace_queue(
+                            code, token, body.get("tracks"),
+                            index=body.get("index", 0),
+                            playing=body.get("playing", True),
+                            position=body.get("position", 0),
+                        )
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "remove" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.remove(code, token, body.get("index"))
+                        self._json(200, {"jam": jam})
+                        return
+                    if action == "move" and method == "POST":
+                        body = self._body()
+                        jam = app.jams.move(code, token, body.get("from"), body.get("to"))
+                        self._json(200, {"jam": jam})
+                        return
+            raise ApiError(404, "not found")
 
         # Audio relay
         if head == "stream" and method == "GET" and len(parts) == 2:
@@ -461,7 +700,14 @@ class MusifyHandler(BaseHTTPRequestHandler):
         # An <audio> tag cannot send custom headers, so the stream URL carries
         # ?account=<id>. Downloaded songs are served from disk first, which is
         # also what makes offline playback work.
-        account = (self._q(query, "account") or self._requested_account() or "").strip()
+        header_account = (self.headers.get("X-Musify-Account") or "").strip()
+        session_account = ""
+        token = self._session_token()
+        if token:
+            session = self.app.sessions.resolve(token)
+            if session is not None:
+                session_account = str(session.get("accountId") or "")
+        account = (header_account or session_account or self._q(query, "account") or "").strip()
         if account and self.app.accounts.exists(account):
             local = self.app.downloads.local_file(account, video_id)
             if local is not None:

@@ -87,7 +87,14 @@ class FakeYT:
 
     def lyrics(self, video_id):
         self.calls.append(("lyrics", video_id))
-        return {"videoId": video_id, "hasTimestamps": False, "lyrics": "La la la"}
+        return {
+            "videoId": video_id,
+            "hasTimestamps": False,
+            "source": "YouTube Music",
+            "provider": "youtube",
+            "plain": "La la la",
+            "lines": [{"text": "La la la", "start": None, "end": None}],
+        }
 
 
 class FakeAudio:
@@ -310,7 +317,9 @@ class ServerTests(unittest.TestCase):
         status, _, data = self.json("GET", "/api/radio/dQw4w9WgXcQ")
         self.assertEqual((status, data["seed"], data["tracks"][0]["id"]), (200, VIDEO, track(3)["id"]))
         status, _, data = self.json("GET", "/api/lyrics/dQw4w9WgXcQ")
-        self.assertEqual((status, data["lyrics"]), (200, "La la la"))
+        self.assertEqual(status, 200)
+        self.assertEqual(data["lines"][0]["text"], "La la la")
+        self.assertFalse(data["hasTimestamps"])
         status, _, data = self.json("GET", "/api/browse?params=ggMPOg1uX1JOQWZFeDByc2Jm&title=Chill")
         self.assertEqual((status, data["title"]), (200, "Chill"))
 
@@ -666,6 +675,114 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((status, data["downloads"]), (200, []))
         status, _, data = self.json("GET", "/api/downloads/nope")
         self.assertEqual(status, 404)
+
+    # ── Server sign-in sessions ──────────────────────────────────────────────
+    @staticmethod
+    def _session_token(headers: dict) -> str:
+        raw = headers.get("set-cookie") or ""
+        first = raw.split(";", 1)[0]
+        return first.split("=", 1)[1] if "=" in first else ""
+
+    def test_auth_register_login_two_devices_share_account(self) -> None:
+        status, headers, data = self.json("POST", "/api/auth/register", {"name": "Mia", "password": "secret123"})
+        self.assertEqual(status, 201)
+        mia = data["account"]
+        self.assertEqual(mia["name"], "Mia")
+        self.assertTrue(mia["hasPassword"])
+        self.assertNotIn("passwordHash", mia)
+        cookie_header = headers.get("set-cookie") or ""
+        self.assertIn("musify_session=", cookie_header)
+        self.assertIn("HttpOnly", cookie_header)
+        self.assertIn("SameSite=Lax", cookie_header)
+        self.assertIn("Max-Age=", cookie_header)
+        desktop_token = self._session_token(headers)
+        self.assertTrue(desktop_token)
+        desktop = {"Cookie": f"musify_session={desktop_token}"}
+
+        status, _, session = self.json("GET", "/api/auth/session", headers=desktop)
+        self.assertEqual((status, session["authenticated"], session["account"]["id"]), (200, True, mia["id"]))
+
+        # Desktop signs in, then the mobile signs in separately and stays signed in too.
+        song = track(1)
+        self.assertEqual(self.json("POST", "/api/library/like", {"track": song}, headers=desktop)[0], 200)
+        status, mobile_headers, mobile_data = self.json("POST", "/api/auth/login", {"name": "mia", "password": "secret123"})
+        self.assertEqual(status, 200)
+        self.assertEqual(mobile_data["account"]["id"], mia["id"])
+        mobile_token = self._session_token(mobile_headers)
+        self.assertTrue(mobile_token)
+        self.assertNotEqual(desktop_token, mobile_token)
+        mobile = {"Cookie": f"musify_session={mobile_token}"}
+
+        # Both devices read the same server library; the default account stays separate.
+        for headers_for_device in (desktop, mobile):
+            status, _, library = self.json("GET", "/api/library", headers=headers_for_device)
+            self.assertEqual(status, 200)
+            self.assertEqual([t["id"] for t in library["liked"]], [song["id"]])
+        status, _, default_library = self.json("GET", "/api/library")
+        self.assertEqual(default_library["liked"], [])
+
+        # The X-Musify-Session header (used by the CLI) works without a cookie.
+        status, _, header_library = self.json("GET", "/api/library", headers={"X-Musify-Session": mobile_token})
+        self.assertEqual((status, [t["id"] for t in header_library["liked"]]), (200, [song["id"]]))
+
+        # A downloaded song streams from the signed-in account without ?account=.
+        status, _, _ = self.json("POST", f"/api/downloads/{song['id']}", {"track": song}, headers=desktop)
+        self.assertEqual(status, 200)
+        self.audio.upstream_calls.clear()
+        status, _, body = self.request("GET", f"/api/stream/{song['id']}", headers=mobile)
+        self.assertEqual((status, body), (200, FakeAudio.body))
+        self.assertEqual(self.audio.upstream_calls, [])
+
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "Mia", "password": "wrong"})[0], 401)
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "Nobody", "password": "secret123"})[0], 401)
+        self.assertEqual(self.json("POST", "/api/auth/register", {"name": "Mia", "password": "secret123"})[0], 400)
+        self.assertEqual(self.json("POST", "/api/auth/register", {"name": "Short", "password": "abc"})[0], 400)
+
+    def test_auth_password_logout_legacy_and_delete_session(self) -> None:
+        status, headers, data = self.json("POST", "/api/auth/register", {"name": "Leo", "password": "firstpass"})
+        self.assertEqual(status, 201)
+        leo_id = data["account"]["id"]
+        desktop_token = self._session_token(headers)
+        desktop = {"Cookie": f"musify_session={desktop_token}"}
+
+        # Password change needs the current password and keeps other devices signed in.
+        status, _, _ = self.json("POST", "/api/auth/login", {"name": "Leo", "password": "firstpass"})
+        status, mobile_headers, _ = self.json("POST", "/api/auth/login", {"name": "Leo", "password": "firstpass"})
+        self.assertEqual(status, 200)
+        mobile_token = self._session_token(mobile_headers)
+        mobile = {"Cookie": f"musify_session={mobile_token}"}
+        self.assertEqual(self.json("POST", "/api/auth/password", {"currentPassword": "wrong", "newPassword": "secondpass"}, headers=desktop)[0], 403)
+        self.assertEqual(self.json("POST", "/api/auth/password", {"currentPassword": "firstpass", "newPassword": "abc"}, headers=desktop)[0], 400)
+        status, _, changed = self.json("POST", "/api/auth/password", {"currentPassword": "firstpass", "newPassword": "secondpass"}, headers=desktop)
+        self.assertEqual((status, changed["account"]["hasPassword"]), (200, True))
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "Leo", "password": "firstpass"})[0], 401)
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "Leo", "password": "secondpass"})[0], 200)
+        self.assertEqual(self.json("GET", "/api/library", headers=mobile)[0], 200)
+
+        # Signing out one device does not sign out the other.
+        status, logout_headers, logged_out = self.json("POST", "/api/auth/logout", headers=desktop)
+        self.assertEqual((status, logged_out["ok"]), (200, True))
+        self.assertIn("Max-Age=0", logout_headers.get("set-cookie") or "")
+        self.assertEqual(self.json("GET", "/api/library", headers=desktop)[0], 401)
+        status, _, old_session = self.json("GET", "/api/auth/session", headers=desktop)
+        self.assertEqual((status, old_session["authenticated"]), (200, False))
+        self.assertEqual(self.json("GET", "/api/library", headers=mobile)[0], 200)
+
+        # The old passwordless default account can sign in with no password,
+        # or set its first password on the first sign-in.
+        status, _, open_session = self.json("POST", "/api/auth/login", {"name": "You", "password": ""})
+        self.assertEqual((status, open_session["authenticated"], open_session["account"]["hasPassword"]), (200, True, False))
+        status, _, locked = self.json("POST", "/api/auth/login", {"name": "You", "password": "lockpass"})
+        self.assertEqual((status, locked["account"]["hasPassword"]), (200, True))
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "You", "password": ""})[0], 401)
+        self.assertEqual(self.json("POST", "/api/auth/login", {"name": "You", "password": "lockpass"})[0], 200)
+
+        # Deleting an account removes its sessions everywhere.
+        self.assertEqual(self.json("DELETE", f"/api/accounts/{leo_id}")[0], 200)
+        self.assertEqual(self.json("GET", "/api/library", headers=mobile)[0], 401)
+        status, _, gone = self.json("GET", "/api/auth/session", headers=mobile)
+        self.assertEqual((status, gone["authenticated"]), (200, False))
+        self.assertEqual(self.json("GET", "/api/auth/session")[2]["authenticated"], False)
 
 
 if __name__ == "__main__":

@@ -1131,14 +1131,25 @@ export function openTrackMenu(track, anchor) {
   const album = track.album && track.album.id ? track.album : null;
   const liked = isLiked(track.id);
   const downloaded = isDownloaded(track.id);
-  const items = [
-    { label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) },
-    { label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) },
-    { label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) },
+  const inJam = !!(state.jam && state.jam.active);
+  const jamOwner = inJam && state.jam.role === 'owner';
+  const items = [];
+  if (inJam) {
+    if (jamOwner) {
+      items.push({ label: 'Play now for everyone', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+    }
+    items.push({ label: 'Add to jam queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+    items.push({ label: 'Play next in jam', icon: 'queue', onClick: () => addToQueue(track, true) });
+  } else {
+    items.push({ label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+    items.push({ label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) });
+    items.push({ label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+  }
+  items.push(
     { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
     { label: downloaded ? 'Remove download' : 'Download for offline', icon: downloaded ? 'check' : 'download', onClick: () => toggleDownloadTrack(track) },
     { sep: true },
-  ];
+  );
   if (album) items.push({ label: 'Go to album', icon: 'disc', onClick: () => navigate(`/album/${encodeURIComponent(album.id)}`) });
   if (artist) items.push({ label: 'Go to artist', icon: 'user', onClick: () => navigate(`/artist/${encodeURIComponent(artist.id)}`) });
   items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });

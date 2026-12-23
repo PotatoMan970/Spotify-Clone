@@ -2,13 +2,14 @@
 // installs as a web app. Audio, API calls and live catalogue data always go
 // straight to the network; nothing is proxied or cached from /api/.
 
-const VERSION = 'musify-shell-v1';
+const VERSION = 'musify-shell-v3';
 const SHELL = [
   '/',
   '/static/app.css',
   '/static/js/core.js',
   '/static/js/player.js',
   '/static/js/pages.js',
+  '/static/js/jam.js',
   '/static/js/app.js',
   '/static/manifest.json',
   '/static/favicon.svg',

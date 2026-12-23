@@ -18,6 +18,7 @@ export const els = {
   npOverlay: $('#np-overlay'),
   npTabBody: $('#np-tab-body'),
   audio: $('#audio'),
+  authGate: $('#auth-gate'),
 };
 
 export const state = {
@@ -46,7 +47,15 @@ export const state = {
   browseSeq: 0,
   libraryUI: { filter: 'all', sort: 'recent', query: '', seq: 0, timer: null, results: null, loading: false },
   quick: { seq: 0, timer: null, items: [], active: -1 },
-  np: { open: false, tab: 'lyrics', lyrics: null, lyricsSeq: 0, lyricIndex: -1, radio: null, radioLoading: false, dragFrom: null },
+  np: {
+    open: false, tab: 'lyrics', lyrics: null, lyricsSeq: 0, lyricIndex: -1,
+    lyricsOffset: 0, lyricsFollow: true, radio: null, radioLoading: false, dragFrom: null,
+  },
+  jam: {
+    active: false, code: '', token: '', memberId: '', role: 'guest', state: null,
+    pollTimer: null, polling: false, starting: false, savedPlayer: null,
+    playback: null, lastRevision: -1, error: '', endedMessage: '', restoring: false,
+  },
   video: { open: false, wasPlaying: false },
   modal: { onClose: null, onConfirm: null, submitting: false, track: null },
   menu: { items: [], anchor: null },
@@ -158,29 +167,30 @@ export function hrefFor(item) {
 
 // ── API ─────────────────────────────────────────────────────────────────────
 export function accountHeaders(extra = {}) {
-  const id = state.account && state.account.id;
-  return id ? { ...extra, 'X-Musify-Account': id } : { ...extra };
-}
-
-export function storedAccountId() {
-  try { return localStorage.getItem('musify.account') || ''; } catch { return ''; }
-}
-
-export function rememberAccount(id) {
-  try {
-    if (id) localStorage.setItem('musify.account', id);
-    else localStorage.removeItem('musify.account');
-  } catch { /* private browsing or storage disabled */ }
+  // Browser requests use the server session cookie. No account id is stored
+  // locally, so the same account can be signed in on several devices.
+  return { ...extra };
 }
 
 export function refreshAccountUI() {
   const account = state.account;
   if (!account) return;
   const button = $('.profile-btn');
-  if (button) button.setAttribute('aria-label', `Profile: ${account.name}. Switch profile`);
+  if (button) button.setAttribute('aria-label', `Account: ${account.name}. Open account`);
   const avatar = button && button.querySelector('.avatar');
   if (avatar) avatar.textContent = String(account.name || '?').trim().charAt(0).toUpperCase() || '?';
   if (button) button.querySelectorAll('.profile-name').forEach((node) => { node.textContent = account.name; });
+}
+
+export function jamApiFetch(path, { method = 'GET', body, signal, keepalive = false } = {}) {
+  const extra = {};
+  if (state.jam && state.jam.token) extra['X-Jam-Token'] = state.jam.token;
+  const options = { method, signal, keepalive, headers: accountHeaders(extra) };
+  if (body !== undefined) {
+    options.headers = accountHeaders({ ...extra, 'Content-Type': 'application/json' });
+    options.body = JSON.stringify(body);
+  }
+  return sendFetch(path, options);
 }
 
 export async function apiFetch(path, { method = 'GET', body, signal, keepalive = false } = {}) {
@@ -189,6 +199,10 @@ export async function apiFetch(path, { method = 'GET', body, signal, keepalive =
     options.headers = accountHeaders({ 'Content-Type': 'application/json' });
     options.body = JSON.stringify(body);
   }
+  return sendFetch(path, options);
+}
+
+async function sendFetch(path, options) {
   let response;
   try {
     response = await fetch(path, options);
@@ -198,7 +212,12 @@ export async function apiFetch(path, { method = 'GET', body, signal, keepalive =
   }
   let data = null;
   try { data = await response.json(); } catch { /* empty body */ }
-  if (!response.ok) throw new Error((data && data.error) || `Request failed (${response.status})`);
+  if (!response.ok) {
+    if (response.status === 401 && !String(path).startsWith('/api/auth/')) {
+      window.dispatchEvent(new CustomEvent('musify:auth-required'));
+    }
+    throw new Error((data && data.error) || `Request failed (${response.status})`);
+  }
   return data;
 }
 
@@ -484,48 +503,89 @@ export function openConfirm({ title, message, confirmLabel = 'Confirm', danger =
 }
 
 export function openProfileModal() {
-  const accounts = state.accounts || [];
-  const activeId = state.account && state.account.id;
-  const rows = accounts.map((account) => {
-    const id = esc(account.id);
-    const name = esc(account.name || 'Profile');
-    const active = account.id === activeId;
-    const initial = String(account.name || '?').trim().charAt(0).toUpperCase() || '?';
-    return `<div class="account-row${active ? ' is-active' : ''}" role="listitem">
-      <button class="account-pick" type="button" data-action="switch-account" data-id="${id}" aria-pressed="${active}">
-        <span class="avatar account-avatar">${esc(initial)}</span>
-        <span class="account-info"><strong>${name}</strong><small>${active ? 'Listening now' : 'Switch to this profile'}</small></span>
-        ${active ? `<span class="account-check">${icon('check')}</span>` : ''}
-      </button>
-      <button class="icon-btn" type="button" data-action="rename-account" data-id="${id}" title="Rename profile" aria-label="Rename ${name}">${icon('edit')}</button>
-      <button class="icon-btn" type="button" data-action="delete-account" data-id="${id}" title="Delete profile" aria-label="Delete ${name}"${accounts.length <= 1 ? ' disabled' : ''}>${icon('trash')}</button>
-    </div>`;
-  }).join('');
+  const account = state.account;
+  if (!account) return;
+  const id = esc(account.id);
+  const name = esc(account.name || 'Account');
+  const initial = esc(String(account.name || '?').trim().charAt(0).toUpperCase() || '?');
+  const hasPassword = !!account.hasPassword;
+  const currentField = hasPassword
+    ? `<label class="field-label" for="account-current-password">Current password</label>
+      <input id="account-current-password" name="currentPassword" class="text-input" type="password" autocomplete="current-password" required>`
+    : `<p class="modal-note account-note">This account has no password yet. Set one so only people who know it can sign in.</p>`;
   openModal(`<div class="modal-card account-modal">
-    <div class="modal-head"><div><span class="eyebrow">Family profiles</span><h3>Who is listening?</h3></div><button class="icon-btn" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
+    <div class="modal-head"><div><span class="eyebrow">Server account</span><h3>${name}</h3></div><button class="icon-btn" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
     <div class="modal-body">
-      <p class="modal-note">Each person gets their own liked songs, playlists, queue and downloads on this Musify server. Pick a profile, or add a new one for someone in your family.</p>
-      <div class="account-list" role="list">${rows}</div>
-      <form id="account-form" class="account-form" autocomplete="off">
-        <label class="field-label" for="account-name">Add a profile</label>
-        <div class="account-form-row">
-          <input id="account-name" name="name" class="text-input" type="text" maxlength="40" placeholder="Name (for example, Mia)" autocomplete="off" spellcheck="false">
-          <button class="pill-btn primary" type="submit">${icon('plus')}<span>Add profile</span></button>
-        </div>
+      <div class="account-self">
+        <span class="avatar account-avatar">${initial}</span>
+        <div class="account-info"><strong>${name}</strong><small>Signed in · ${hasPassword ? 'password set' : 'no password yet'}</small></div>
+        <span class="account-check">${icon('check')}</span>
+      </div>
+      <p class="modal-note">Your account and library are stored on this Musify server. Sign in with the same name and password on your phone or another browser. Both devices stay signed in at the same time.</p>
+      <form id="account-password-form" class="account-form" autocomplete="off">
+        <span class="field-label">${hasPassword ? 'Change password' : 'Set a password'}</span>
+        ${currentField}
+        <label class="field-label" for="account-new-password">New password</label>
+        <input id="account-new-password" name="newPassword" class="text-input" type="password" minlength="4" autocomplete="new-password" placeholder="At least 4 characters" required>
+        <button class="pill-btn primary" type="submit">${icon('check')}<span>${hasPassword ? 'Change password' : 'Set password'}</span></button>
       </form>
-      <p class="modal-note account-note">Profiles have no passwords. They keep libraries and downloads separate, but anyone who can open Musify can pick any profile. Downloaded songs are stored on the computer that runs the desktop app.</p>
+      <div class="account-manage-actions">
+        <button class="pill-btn" type="button" data-action="rename-account" data-id="${id}">${icon('edit')}<span>Rename</span></button>
+        <button class="pill-btn" type="button" data-action="sign-out">${icon('user')}<span>Sign out</span></button>
+        <button class="pill-btn danger" type="button" data-action="delete-account" data-id="${id}">${icon('trash')}<span>Delete account</span></button>
+      </div>
     </div>
     <div class="modal-foot"><button class="pill-btn" type="button" data-action="close-modal">Close</button></div>
   </div>`);
 }
 
+export function showAuthGate(mode = 'login', { error = '', notice = '', name = '' } = {}) {
+  const gate = els.authGate || $('#auth-gate');
+  if (!gate) return;
+  const signup = mode === 'register';
+  gate.innerHTML = `<div class="auth-card">
+    <div class="auth-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="currentColor"/><path d="M8 12.5c5.5-1.7 11-1.2 16 1.2M9 17c4.6-1.3 9.1-.9 13.4 1.1M10.5 21.2c3.4-.9 6.8-.6 10 .9" fill="none" stroke="#000" stroke-width="2.6" stroke-linecap="round"/></svg></span><span>Musify</span></div>
+    <h1 id="auth-title">${signup ? 'Create your account' : 'Sign in to Musify'}</h1>
+    <p class="auth-lead">${signup ? 'Create an account on this server. Use the same name and password on your phone and other browsers.' : 'Your account lives on the Musify server. Sign in here and on your phone at the same time.'}</p>
+    <div class="auth-tabs" role="tablist" aria-label="Account access">
+      <button class="auth-tab${signup ? '' : ' active'}" type="button" role="tab" aria-selected="${signup ? 'false' : 'true'}" data-action="auth-tab" data-mode="login">Sign in</button>
+      <button class="auth-tab${signup ? ' active' : ''}" type="button" role="tab" aria-selected="${signup ? 'true' : 'false'}" data-action="auth-tab" data-mode="register">Create account</button>
+    </div>
+    <form id="auth-form" class="auth-form" data-mode="${signup ? 'register' : 'login'}" autocomplete="on">
+      ${error ? `<p class="auth-error" role="alert">${esc(error)}</p>` : ''}
+      ${notice ? `<p class="auth-notice">${esc(notice)}</p>` : ''}
+      <label class="field-label" for="auth-name">Account name</label>
+      <input id="auth-name" name="name" class="text-input" type="text" maxlength="40" value="${esc(name)}" autocomplete="username" placeholder="For example, Jacob" spellcheck="false" required>
+      <label class="field-label" for="auth-password">Password</label>
+      <input id="auth-password" name="password" class="text-input" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" placeholder="${signup ? 'At least 4 characters' : 'Password'}"${signup ? ' minlength="4" required' : ''}>
+      ${signup ? '' : '<p class="auth-hint">Older accounts with no password yet can leave this blank, or type a new password to lock the account.</p>'}
+      <button class="pill-btn primary auth-submit" type="submit">${signup ? 'Create account' : 'Sign in'}</button>
+    </form>
+    <p class="auth-foot">Both your browser and phone can be signed in to the same account at the same time.</p>
+  </div>`;
+  gate.classList.remove('hidden');
+  gate.removeAttribute('aria-hidden');
+  document.body.classList.add('auth-open');
+  const input = $('#auth-name');
+  if (input) setTimeout(() => { try { input.focus(); } catch { /* ignore */ } }, 30);
+}
+
+export function hideAuthGate() {
+  const gate = els.authGate || $('#auth-gate');
+  if (!gate) return;
+  gate.classList.add('hidden');
+  gate.setAttribute('aria-hidden', 'true');
+  gate.innerHTML = '';
+  document.body.classList.remove('auth-open');
+}
+
 export function openRenameAccountModal(account) {
   if (!account) return;
   openModal(`<div class="modal-card">
-    <div class="modal-head"><div><span class="eyebrow">Family profile</span><h3>Rename profile</h3></div><button class="icon-btn" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
+    <div class="modal-head"><div><span class="eyebrow">Server account</span><h3>Rename account</h3></div><button class="icon-btn" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
     <form id="account-rename-form" data-id="${esc(account.id)}" autocomplete="off">
       <div class="modal-body">
-        <label class="field-label" for="account-rename-input">Profile name</label>
+        <label class="field-label" for="account-rename-input">Account name</label>
         <input id="account-rename-input" name="name" class="text-input" type="text" maxlength="40" value="${esc(account.name || '')}" autocomplete="off" spellcheck="false">
       </div>
       <div class="modal-foot"><button class="pill-btn" type="button" data-action="close-modal">Cancel</button><button class="pill-btn primary" type="submit">Save name</button></div>
@@ -536,7 +596,7 @@ export function openRenameAccountModal(account) {
 }
 
 // ── Routing helpers ─────────────────────────────────────────────────────────
-const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'downloads']);
+const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'downloads', 'jam']);
 
 export function parseRoute() {
   const raw = location.hash.replace(/^#\/?/, '') || 'home';
