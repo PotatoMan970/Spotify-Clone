@@ -470,7 +470,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 
 /* ── Overlays, now playing, dialogs, menus ─────────────────────────────── */
 .hidden { display: none !important; }
-.overlay-root { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.overlay-root { position: fixed; inset: 0; z-index: 170; display: flex; align-items: center; justify-content: center; padding: 20px; }
 .modal-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.72); backdrop-filter: blur(4px); }
 .overlay-root .modal-card, .overlay-root .video-dialog, .overlay-root .confirm-dialog { position: relative; z-index: 1; width: min(100%, 480px); background: #1c1c1c; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.65); overflow: hidden; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 22px 10px; }
@@ -641,7 +641,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
   .player { padding: 0 12px; display: flex; align-items: center; background: #101010; border-top: 1px solid rgba(255,255,255,.08); }
   .player-left { flex: 1; gap: 10px; width: 100%; }
   .player-art { width: 44px; height: 44px; }
-  .player-center, .player-right, .player-left .like-btn { display: none !important; }
+  .player-center, .player-right { display: none !important; }
   .player-left .mobile-only { width: 36px; height: 36px; color: #fff; }
   .player-left .mobile-only.js-play { background: #fff; color: #000; width: 34px; height: 34px; }
   .player-left .mobile-only.js-play:hover { background: #f0f0f0; }
@@ -729,7 +729,8 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
   .np-bottom { padding: 8px 0 16px; gap: 10px; }
   .np-controls { gap: 18px; }
   .np-controls .play-btn.large { width: 54px; height: 54px; }
-  .np-extra { display: none; }
+  .np-extra { gap: 6px; }
+  .np-extra .pill-btn { min-height: 34px; padding: 6px 12px; }
   .np-progress-row { max-width: 100%; }
   .lyrics-line { font-size: 17px; padding: 6px 8px; }
   .overlay-root { padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom)); align-items: flex-end; }
