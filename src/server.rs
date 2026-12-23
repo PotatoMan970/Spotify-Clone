@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::catalogue::Catalogue;
 use crate::error::AppError;
@@ -24,6 +24,155 @@ pub struct AppState {
     pub jams: Mutex<JamManager>,
     pub catalogue: Catalogue,
     pub static_dir: PathBuf,
+    pub remote: RemoteHub,
+}
+
+const REMOTE_ACTIVE_TTL: Duration = Duration::from_secs(6);
+const REMOTE_POLL_WAIT: Duration = Duration::from_secs(4);
+
+#[derive(Clone)]
+struct RemotePlayerState {
+    title: String,
+    artist: String,
+    artwork: String,
+    position: f64,
+    duration: f64,
+    is_playing: bool,
+}
+
+struct RemoteSlot {
+    account_id: String,
+    state: Option<RemotePlayerState>,
+    last_seen: Instant,
+    pending: VecDeque<String>,
+}
+
+struct RemoteInner {
+    slots: BTreeMap<String, RemoteSlot>,
+}
+
+impl RemoteInner {
+    fn prune(&mut self, now: Instant) {
+        self.slots.retain(|_, slot| now.duration_since(slot.last_seen) < Duration::from_secs(3600));
+    }
+}
+
+/// Keeps the live browser player state per session token and queues remote
+/// commands for the browser that owns that token.
+pub struct RemoteHub {
+    inner: Mutex<RemoteInner>,
+    wake: Condvar,
+}
+
+impl RemoteHub {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(RemoteInner { slots: BTreeMap::new() }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn update_state(&self, token: &str, account_id: &str, next: RemotePlayerState) {
+        let now = Instant::now();
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        inner.prune(now);
+        let slot = inner.slots.entry(token.to_string()).or_insert_with(|| RemoteSlot {
+            account_id: account_id.to_string(),
+            state: None,
+            last_seen: now,
+            pending: VecDeque::new(),
+        });
+        if slot.account_id != account_id {
+            return;
+        }
+        slot.state = Some(next);
+        slot.last_seen = now;
+    }
+
+    fn state_payload(&self, token: &str, account_id: &str) -> Value {
+        let now = Instant::now();
+        let inner = self.inner.lock().ok();
+        let active = inner.as_ref().and_then(|guard| guard.slots.get(token)).filter(|slot| {
+            slot.account_id == account_id && now.duration_since(slot.last_seen) <= REMOTE_ACTIVE_TTL && slot.state.is_some()
+        });
+        match active.and_then(|slot| slot.state.as_ref()) {
+            Some(player) => obj(vec![
+                ("active", b(true)),
+                ("title", s(player.title.clone())),
+                ("artist", s(player.artist.clone())),
+                ("artwork", s(player.artwork.clone())),
+                ("position", n(player.position)),
+                ("duration", n(player.duration)),
+                ("is_playing", b(player.is_playing)),
+            ]),
+            None => obj(vec![
+                ("active", b(false)),
+                ("title", Value::Null),
+                ("artist", Value::Null),
+                ("artwork", Value::Null),
+                ("position", n(0.0)),
+                ("duration", n(0.0)),
+                ("is_playing", b(false)),
+            ]),
+        }
+    }
+
+    fn queue_action(&self, token: &str, account_id: &str, action: &str) -> Result<bool, AppError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().map_err(|_| AppError::internal("remote lock failed"))?;
+        inner.prune(now);
+        let slot = match inner.slots.get_mut(token) {
+            Some(slot) => slot,
+            None => return Ok(false),
+        };
+        if slot.account_id != account_id || now.duration_since(slot.last_seen) > REMOTE_ACTIVE_TTL {
+            return Ok(false);
+        }
+        slot.pending.push_back(action.to_string());
+        self.wake.notify_all();
+        Ok(true)
+    }
+
+    fn next_action(&self, token: &str, account_id: &str, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        let mut guard = self.inner.lock().ok()?;
+        {
+            let slot = guard.slots.entry(token.to_string()).or_insert_with(|| RemoteSlot {
+                account_id: account_id.to_string(),
+                state: None,
+                last_seen: Instant::now(),
+                pending: VecDeque::new(),
+            });
+            if slot.account_id != account_id {
+                return None;
+            }
+            if let Some(action) = slot.pending.pop_front() {
+                slot.last_seen = Instant::now();
+                return Some(action);
+            }
+        }
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            {
+                let slot = guard.slots.get_mut(token)?;
+                slot.last_seen = now;
+                if let Some(action) = slot.pending.pop_front() {
+                    return Some(action);
+                }
+            }
+            let (next_guard, timed_out) = self.wake.wait_timeout(guard, deadline.saturating_duration_since(now)).ok()?;
+            guard = next_guard;
+            if timed_out.timed_out() {
+                return None;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -652,6 +801,10 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
         return Ok(Response::json(200, &state.catalogue.lyrics(&video_id)));
     }
 
+    if head == "remote" {
+        return handle_remote(state, req);
+    }
+
     if head == "jams" {
         return handle_jams(state, req);
     }
@@ -692,6 +845,77 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
     }
 
     Err(AppError::not_found("not found"))
+}
+
+fn remote_identity(state: &AppState, req: &Request) -> Result<(String, String), AppError> {
+    let token = session_token(req);
+    if token.is_empty() {
+        return Err(AppError::unauthorized("sign in required"));
+    }
+    let mut backend = state.backend.lock().map_err(|_| AppError::internal("data lock failed"))?;
+    let account_id = backend.resolve_session(&token).ok_or_else(|| AppError::unauthorized("your session has ended. Sign in again."))?;
+    Ok((token, account_id))
+}
+
+fn clean_text(value: &Value, key: &str, max_len: usize) -> String {
+    let text = value.get(key).and_then(|item| item.as_str()).unwrap_or("");
+    text.chars().take(max_len).collect()
+}
+
+fn handle_remote(state: &AppState, req: &Request) -> Result<Response, AppError> {
+    let method = req.method.as_str();
+    let parts = &req.parts;
+    if parts.len() != 3 {
+        return Err(AppError::not_found("not found"));
+    }
+    match (parts[2].as_str(), method) {
+        ("state", "GET") => {
+            let (token, account_id) = remote_identity(state, req)?;
+            return Ok(Response::json(200, &state.remote.state_payload(&token, &account_id)));
+        }
+        ("state", "POST") => {
+            let (token, account_id) = remote_identity(state, req)?;
+            let body = body_object(req)?;
+            let position = body.get("position").and_then(|value| value.as_f64()).unwrap_or(0.0);
+            let duration = body.get("duration").and_then(|value| value.as_f64()).unwrap_or(0.0);
+            let next = RemotePlayerState {
+                title: clean_text(&body, "title", 500),
+                artist: clean_text(&body, "artist", 500),
+                artwork: clean_text(&body, "artwork", 4096),
+                position: if position.is_finite() && position > 0.0 { position } else { 0.0 },
+                duration: if duration.is_finite() && duration > 0.0 { duration } else { 0.0 },
+                is_playing: body.get("is_playing").and_then(|value| value.as_bool()).unwrap_or(false),
+            };
+            state.remote.update_state(&token, &account_id, next);
+            return Ok(Response::json(200, &obj(vec![("ok", b(true))])));
+        }
+        ("action", "POST") => {
+            let (token, account_id) = remote_identity(state, req)?;
+            let body = body_object(req)?;
+            let action = body.get("action").and_then(|value| value.as_str()).unwrap_or("");
+            if !matches!(action, "previous" | "toggle" | "next") {
+                return Err(AppError::bad_request("action must be previous, toggle or next"));
+            }
+            if !state.remote.queue_action(&token, &account_id, action)? {
+                return Err(AppError::new(409, "no active player"));
+            }
+            return Ok(Response::json(200, &obj(vec![
+                ("ok", b(true)),
+                ("action", s(action)),
+                ("queued", b(true)),
+            ])));
+        }
+        ("events", "GET") => {
+            let (token, account_id) = remote_identity(state, req)?;
+            let action = state.remote.next_action(&token, &account_id, REMOTE_POLL_WAIT);
+            let payload = match action {
+                Some(action) => obj(vec![("action", s(action))]),
+                None => obj(vec![("action", Value::Null)]),
+            };
+            return Ok(Response::json(200, &payload));
+        }
+        _ => Err(AppError::not_found("not found")),
+    }
 }
 
 fn handle_jams(state: &AppState, req: &Request) -> Result<Response, AppError> {
@@ -978,6 +1202,7 @@ pub fn serve(host: &str, port: u16, static_dir: PathBuf, data_dir: PathBuf) -> R
         jams: Mutex::new(JamManager::new()),
         catalogue: Catalogue::new(&data_dir),
         static_dir,
+        remote: RemoteHub::new(),
     });
     let listener = TcpListener::bind((host, port)).map_err(|err| format!("could not bind {}:{}: {}", host, port, err))?;
     println!("Musify {} listening on http://{}:{}", VERSION, host, port);

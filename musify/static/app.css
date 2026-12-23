@@ -554,6 +554,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .np-bottom { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 12px 0 22px; }
 .np-controls { display: flex; align-items: center; gap: 22px; }
 .np-controls .icon-btn { width: 42px; height: 42px; color: rgba(255,255,255,.85); }
+.np-controls .icon-btn.like-btn.is-liked { color: var(--accent); }
 .np-controls .icon-btn .ic { width: 22px; height: 22px; }
 .np-extra { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
 .np-extra .pill-btn { background: rgba(0,0,0,.28); border-color: rgba(255,255,255,.18); min-height: 32px; padding: 6px 13px; font-size: 12px; }
@@ -570,6 +571,8 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .np-queue-head strong { font-size: 13px; color: #fff; }
 .np-queue-actions { display: flex; gap: 6px; }
 .np-queue-actions .pill-btn { min-height: 28px; padding: 4px 10px; font-size: 11px; background: rgba(0,0,0,.25); }
+.np-queue-actions .pill-btn.primary { background: var(--accent); border-color: var(--accent); color: #000; }
+.np-queue-actions .pill-btn.primary:hover { background: var(--accent-bright); border-color: var(--accent-bright); }
 .queue-list { display: flex; flex-direction: column; gap: 2px; }
 .queue-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .queue-row:hover { background: rgba(255,255,255,.09); }

@@ -461,8 +461,16 @@ export function nextTrack(auto = false) {
     return true;
   }
   if (target == null) {
-    if (!auto) toast('End of queue.', '', 'queue');
-    else { p.playing = false; p.currentTime = p.duration || 0; updatePlayerUI(); }
+    if (auto) {
+      // When the queue runs out, keep listening with a radio from this song.
+      if (!state.np.radioLoading) {
+        startRadio(cur);
+        return true;
+      }
+      p.playing = false; p.currentTime = p.duration || 0; updatePlayerUI();
+    } else {
+      toast('End of queue.', '', 'queue');
+    }
     persistStateNow();
     return false;
   }
@@ -1145,7 +1153,7 @@ function queueHTML() {
   return `<div class="np-queue-head">
       <div><strong>Queue</strong> · ${plural(upcomingCount, 'song').replace('songs', 'up next').replace('song', 'up next')}</div>
       <div class="np-queue-actions">
-        <button class="pill-btn" type="button" data-action="start-radio">${icon('radio')}<span>Song radio</span></button>
+        <button class="pill-btn primary" type="button" data-action="start-radio">${icon('radio')}<span>Song radio</span></button>
         <button class="pill-btn" type="button" data-action="clear-queue">${icon('trash')}<span>Clear</span></button>
       </div>
     </div>
@@ -1298,6 +1306,72 @@ window.addEventListener('pagehide', () => {
 window.setInterval(() => {
   if (state.ready && currentTrack()) persistStateNow();
 }, 5000);
+
+// ── Remote control bridge ───────────────────────────────────────────────────
+// The browser pushes its live player state to the server and long-polls for
+// remote commands. Requests use the session cookie, so each signed-in session
+// only reports to and reads from its own remote slot.
+function remoteSnapshot() {
+  const cur = currentTrack();
+  let position = 0;
+  let duration = 0;
+  if (cur) {
+    position = p.loadedId === cur.id ? (Number(audio.currentTime) || p.currentTime || 0) : (p.currentTime || 0);
+    if (p.loadedId === cur.id && Number.isFinite(audio.duration) && audio.duration > 0) duration = audio.duration;
+    else duration = Number(p.duration) || Number(cur.duration) || 0;
+  }
+  return {
+    title: cur ? (cur.title || '') : '',
+    artist: cur ? (cur.artist || '') : '',
+    artwork: cur ? (cur.thumbnail || cur.thumbnailUrl || '') : '',
+    position: Math.max(0, Number(position) || 0),
+    duration: Math.max(0, Number(duration) || 0),
+    is_playing: !!cur && !audio.paused && !audio.ended,
+  };
+}
+
+async function pushRemoteState() {
+  if (!state.ready || !state.account) return;
+  try {
+    await fetch('/api/remote/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(remoteSnapshot()),
+      keepalive: true,
+    });
+  } catch { /* Remote control is best-effort and must never interrupt playback. */ }
+}
+
+function runRemoteAction(action) {
+  if (action === 'previous') prevTrack();
+  else if (action === 'next') nextTrack();
+  else if (action === 'toggle') togglePlay();
+  else return;
+  window.setTimeout(pushRemoteState, 120);
+  window.setTimeout(pushRemoteState, 600);
+}
+
+let remoteBridgeStarted = false;
+export function startRemoteBridge() {
+  if (remoteBridgeStarted) return;
+  remoteBridgeStarted = true;
+  window.setInterval(pushRemoteState, 750);
+  pushRemoteState();
+  const poll = async () => {
+    if (state.ready && state.account) {
+      try {
+        const response = await fetch('/api/remote/events', { credentials: 'same-origin', cache: 'no-store' });
+        if (response.status === 401) return;
+        if (response.ok) {
+          const data = await response.json().catch(() => null);
+          if (data && data.action) runRemoteAction(data.action);
+        }
+      } catch { /* Server may be restarting; try again below. */ }
+    }
+    window.setTimeout(poll, 300);
+  };
+  poll();
+}
 
 setupMediaSession();
 updatePlayerUI();

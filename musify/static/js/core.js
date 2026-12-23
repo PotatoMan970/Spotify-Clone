@@ -313,8 +313,7 @@ export function refreshLikeUI() {
   }
   const track = currentTrack();
   const on = !!track && isLiked(track.id);
-  const barLike = $('#bar-like');
-  if (barLike) {
+  for (const barLike of $$('.js-bar-like')) {
     barLike.hidden = !track;
     barLike.disabled = !track;
     barLike.classList.toggle('is-liked', on);
@@ -328,6 +327,9 @@ export function refreshLikeUI() {
     setUse(overlayLike, on ? 'heart-fill' : 'heart');
     const label = overlayLike.querySelector('span');
     if (label) label.textContent = on ? 'Liked' : 'Like';
+    const text = on ? 'Remove from Liked Songs' : 'Save to Liked Songs';
+    overlayLike.setAttribute('aria-label', text);
+    overlayLike.title = text;
   }
 }
 

@@ -9,7 +9,7 @@ import {
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
 } from './core.js';
 import {
-  restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy,
+  restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge,
   setVolume, toggleMute, removeQueueIndex, clearQueue, moveQueue, openNp, closeNp, setNpTab,
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
   changeLyricOffset, toggleLyricsFollow, seekToLyric,
@@ -359,6 +359,7 @@ async function startSignedIn(account) {
   setLibrary(library, { notify: false });
   restorePlayer(savedPlayer);
   state.ready = true;
+  startRemoteBridge();
   await restoreSavedJam();
   await renderRoute();
 }

@@ -121,7 +121,7 @@
           <button class="player-title js-open-np" id="bar-title" data-action="open-np">Nothing playing</button>
           <div class="player-artist" id="bar-artist">Pick a song to start</div>
         </div>
-        <button class="icon-btn like-btn js-bar-like" id="bar-like" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
+        <button class="icon-btn like-btn js-bar-like mobile-only" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
         <button class="icon-btn mobile-only js-play" data-action="toggle-play" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
         <button class="icon-btn mobile-only" data-action="next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
       </div>
@@ -132,6 +132,7 @@
           <button class="play-btn js-play" data-action="toggle-play" title="Play" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
           <button class="icon-btn" data-action="next" title="Next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
           <button class="icon-btn js-repeat" data-action="toggle-repeat" title="Repeat" aria-label="Repeat"><svg class="ic"><use href="#i-repeat"/></svg></button>
+          <button class="icon-btn like-btn js-bar-like" id="bar-like" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
         </div>
         <div class="progress-row">
           <span class="time js-cur">0:00</span>
@@ -198,10 +199,10 @@
           <button class="play-btn large js-play" data-action="toggle-play" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
           <button class="icon-btn" data-action="next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
           <button class="icon-btn js-repeat" data-action="toggle-repeat" aria-label="Repeat"><svg class="ic"><use href="#i-repeat"/></svg></button>
+          <button class="icon-btn like-btn js-like-current" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
         </div>
         <div class="np-extra">
           <button class="pill-btn js-video" data-action="open-video"><svg class="ic"><use href="#i-video"/></svg><span>Video</span></button>
-          <button class="pill-btn js-like-current" data-action="toggle-like-current"><svg class="ic"><use href="#i-heart"/></svg><span>Like</span></button>
           <button class="pill-btn" data-action="add-current-to-playlist"><svg class="ic"><use href="#i-plus"/></svg><span>Add to playlist</span></button>
         </div>
       </div>
