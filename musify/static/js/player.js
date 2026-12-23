@@ -19,6 +19,8 @@ let lastQueueSentAt = 0;
 let pushRemoteTimer = null;
 let sharedAccountId = '';
 let lastDeviceModalSig = '';
+let pendingLocalTrackId = '';
+let localSelectionAt = 0;
 
 function detectDeviceName() {
   const ua = navigator.userAgent || '';
@@ -35,12 +37,14 @@ function getDeviceIdentity() {
   let id = '';
   let name = '';
   try {
-    id = localStorage.getItem('musify.device.id') || '';
+    // Keep the id per tab so another open tab is a separate device and cannot
+    // overwrite the song this tab is playing.
+    id = sessionStorage.getItem('musify.device.id') || '';
     name = localStorage.getItem('musify.device.name') || '';
   } catch { /* private browsing */ }
   if (!id) {
     id = `dev-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
-    try { localStorage.setItem('musify.device.id', id); } catch { /* ignore */ }
+    try { sessionStorage.setItem('musify.device.id', id); } catch { /* ignore */ }
   }
   if (!name) {
     name = detectDeviceName();
@@ -78,6 +82,26 @@ function markLocalChange(force = false) {
     clearTimeout(pushRemoteTimer);
     pushRemoteTimer = window.setTimeout(() => { pushRemoteState(); }, 40);
   }
+}
+
+function isFreshLocalSelection() {
+  if (!pendingLocalTrackId) return false;
+  if (Date.now() - localSelectionAt > 10000) {
+    pendingLocalTrackId = '';
+    return false;
+  }
+  const cur = currentTrack();
+  return !!cur && cur.id === pendingLocalTrackId;
+}
+
+// A song the user picked on this device is the source of truth for shared
+// playback. Send it right away instead of waiting for a shared state poll.
+function markLocalSelection(track) {
+  if (!sharedDeviceMode()) return;
+  localSelectionAt = Date.now();
+  pendingLocalTrackId = track && track.id ? track.id : '';
+  state.devices.sharedReady = true;
+  markLocalChange(true);
 }
 
 // Make iOS treat this as music: plays with the silent switch and in the background.
@@ -203,7 +227,7 @@ function attemptPlay(silent = false) {
   });
 }
 
-function startAudio(index, startAt = 0, isRetry = false, autoplay = true) {
+function startAudio(index, startAt = 0, isRetry = false, autoplay = true, localIntent = true) {
   if (index < 0 || index >= p.queue.length) return;
   p.index = index;
   const track = rememberTrack(p.queue[index]);
@@ -237,12 +261,13 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true) {
     if (state.np.tab === 'lyrics') loadLyrics(track.id);
     else renderNpTab();
   }
-  markLocalChange();
+  if (localIntent) markLocalSelection(track);
+  else markLocalChange();
   persistStateSoon();
 }
 
-export function loadTrack(index, autoplay = true, { startAt = 0 } = {}) {
-  startAudio(index, startAt, false, autoplay);
+export function loadTrack(index, autoplay = true, { startAt = 0, localIntent = true } = {}) {
+  startAudio(index, startAt, false, autoplay, localIntent);
 }
 
 async function recordRecent(track) {
@@ -498,7 +523,7 @@ export function togglePlay() {
     sendSharedControl(state.devices.sharedPlaying ? 'pause' : 'play');
     return;
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
+  if (sharedDeviceMode() && !state.devices.isOutput) {
     becomeOutput().then((ok) => { if (ok && !transportPlaying()) togglePlay(); });
     return;
   }
@@ -535,7 +560,7 @@ export function nextTrack(auto = false) {
     sendSharedControl('next');
     return true;
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
+  if (sharedDeviceMode() && !state.devices.isOutput) {
     becomeOutput().then((ok) => { if (ok) nextTrack(auto); });
     return true;
   }
@@ -578,7 +603,7 @@ export function prevTrack() {
     sendSharedControl('previous');
     return;
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
+  if (sharedDeviceMode() && !state.devices.isOutput) {
     becomeOutput().then((ok) => { if (ok) prevTrack(); });
     return;
   }
@@ -636,7 +661,7 @@ export function seekTo(seconds) {
     sendSharedControl('seek', { position: target });
     return;
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
+  if (sharedDeviceMode() && !state.devices.isOutput) {
     becomeOutput().then((ok) => { if (ok) seekTo(target); });
     return;
   }
@@ -706,9 +731,8 @@ export async function playQueue(tracks, startIndex = 0, source = null, { shuffle
       return false;
     }
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
-    const ok = await becomeOutput({ skipPlayback: true });
-    if (!ok) return false;
+  if (sharedDeviceMode() && !state.devices.isOutput) {
+    await becomeOutput({ skipPlayback: true });
   }
   if (shuffle === true) p.shuffle = true;
   if (shuffle === false) p.shuffle = false;
@@ -732,9 +756,8 @@ export async function playAtIndex(index) {
     if (state.np.open && state.np.tab !== 'lyrics') renderNpTab();
     return;
   }
-  if (sharedDeviceMode() && state.devices.list.length && !state.devices.isOutput) {
-    const ok = await becomeOutput({ skipPlayback: true });
-    if (!ok) return;
+  if (sharedDeviceMode() && !state.devices.isOutput) {
+    await becomeOutput({ skipPlayback: true });
   }
   if (!(index >= 0 && index < p.queue.length)) return;
   if (state.video.open) closeVideo();
@@ -1588,6 +1611,17 @@ function mirrorSharedTrack(track, position, duration, playing) {
 
 function syncOutputToShared(track, position, duration, playing, force) {
   if (state.jam.active) return;
+  if (pendingLocalTrackId) {
+    if (track.id === pendingLocalTrackId) {
+      pendingLocalTrackId = '';
+    } else if (isFreshLocalSelection()) {
+      // The server has not stored the song this device just picked yet.
+      pushRemoteState();
+      return;
+    } else {
+      pendingLocalTrackId = '';
+    }
+  }
   const cur = currentTrack();
   const durationTarget = duration || Number(track.duration) || 0;
   if (!cur || cur.id !== track.id) {
@@ -1600,13 +1634,13 @@ function syncOutputToShared(track, position, duration, playing, force) {
       p.index = index;
       if (!p.order.includes(index)) p.order.push(index);
     }
-    startAudio(p.index, position, false, playing);
+    startAudio(p.index, position, false, playing, false);
     p.duration = durationTarget || p.duration;
     updateProgressUI();
     return;
   }
   if (p.loadedId !== track.id) {
-    startAudio(p.index, position, false, playing);
+    startAudio(p.index, position, false, playing, false);
     return;
   }
   p.duration = durationTarget || p.duration;
@@ -1667,15 +1701,26 @@ function applySharedEnvelope(data, { skipPlayback = false } = {}) {
   const playing = data.is_playing === true;
   if (!isOutput) {
     dev.sharedReady = false;
-    mirrorSharedTrack(track, position, duration, playing);
+    if (isFreshLocalSelection()) {
+      // This device just chose a song. Keep it instead of mirroring an old song.
+      window.setTimeout(() => { becomeOutput({ skipPlayback: true }); }, 250);
+    } else {
+      mirrorSharedTrack(track, position, duration, playing);
+    }
     return becameOutput;
   }
   if (becameOutput) dev.sharedReady = false;
   if (!dev.sharedReady) {
-    if (Array.isArray(data.queue) && data.queue.length) applySharedQueue(data);
-    syncOutputToShared(track, position, duration, playing, true);
-    dev.sharedReady = true;
-    pushRemoteState(true);
+    if (isFreshLocalSelection()) {
+      // A song picked on this device wins over an older shared song.
+      dev.sharedReady = true;
+      pushRemoteState(true);
+    } else {
+      if (Array.isArray(data.queue) && data.queue.length) applySharedQueue(data);
+      syncOutputToShared(track, position, duration, playing, true);
+      dev.sharedReady = true;
+      pushRemoteState(true);
+    }
   } else {
     syncOutputToShared(track, position, duration, playing, false);
   }
@@ -1698,13 +1743,19 @@ async function sendSharedControl(action, extra = {}) {
 
 async function becomeOutput({ skipPlayback = false } = {}) {
   const dev = getDeviceIdentity();
+  const post = () => fetch('/api/remote/outputs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ device_ids: [dev.id], device_id: dev.id }),
+  });
   try {
-    const response = await fetch('/api/remote/outputs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ device_ids: [dev.id], device_id: dev.id }),
-    });
+    let response = await post();
+    if (!response.ok) {
+      // Make sure the server knows this device, then try once more.
+      await pushRemoteState(true);
+      response = await post();
+    }
     if (!response.ok) return false;
     const data = await response.json().catch(() => null);
     if (!data) return false;
