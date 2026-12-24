@@ -62,10 +62,6 @@ function isRemoteListener() {
   return sharedDeviceMode() && state.devices.list.length > 0 && !state.devices.isOutput;
 }
 
-function remoteControlActive() {
-  return isRemoteListener() && state.devices.outputs.length > 0 && state.devices.sharedActive;
-}
-
 function mirroringShared() {
   return isRemoteListener() && state.devices.sharedActive;
 }
@@ -319,7 +315,10 @@ audio.addEventListener('durationchange', () => {
 
 audio.addEventListener('timeupdate', () => {
   if (state.seeking) return;
-  if (p.loadedId && Number.isFinite(audio.currentTime)) p.currentTime = audio.currentTime;
+  // Keep the requested position while a new seek waits for file metadata.
+  if (p.loadedId && Number.isFinite(audio.currentTime) && !(p.pendingSeek > 0 && audio.currentTime === 0)) {
+    p.currentTime = audio.currentTime;
+  }
   updateProgressUI();
   highlightLyrics();
 });
@@ -484,6 +483,39 @@ export function applyJamPlayback(jam) {
 }
 
 // ── Transport ───────────────────────────────────────────────────────────────
+// The device that presses a control last takes over shared playback. Other
+// devices go silent and follow it until one of them presses a control too.
+function localPause() {
+  audio.pause();
+  p.playing = false;
+  p.loading = false;
+  els.app.classList.remove('is-playing');
+  updatePlayerUI();
+  updateMediaSession();
+  markLocalChange();
+  persistStateSoon();
+}
+
+function localPlay() {
+  const cur = currentTrack();
+  if (!cur) {
+    if (p.queue.length) loadTrack(Math.max(0, p.index), true, { startAt: p.currentTime || 0 });
+    else { toast('Search for a song to start listening.', '', 'search'); navigate('/search'); }
+    return;
+  }
+  if (state.video.open) closeVideo();
+  if (p.loadedId !== cur.id) {
+    loadTrack(p.index, true, { startAt: p.currentTime || 0 });
+    return;
+  }
+  if (audio.ended || (p.duration > 0 && p.currentTime >= p.duration - 0.05 && !p.playing)) {
+    try { audio.currentTime = 0; p.currentTime = 0; } catch { /* ignore */ }
+  }
+  p.loading = true;
+  updatePlayerUI();
+  attemptPlay();
+}
+
 export function togglePlay() {
   if (state.jam.active) {
     const jam = state.jam.state;
@@ -519,32 +551,17 @@ export function togglePlay() {
     jamOwnerAction(jam.playing ? 'pause' : 'play', { position });
     return;
   }
-  if (remoteControlActive()) {
-    sendSharedControl(state.devices.sharedPlaying ? 'pause' : 'play');
-    return;
-  }
   if (sharedDeviceMode() && !state.devices.isOutput) {
-    becomeOutput().then((ok) => { if (ok && !transportPlaying()) togglePlay(); });
+    const wasPlaying = state.devices.sharedActive ? state.devices.sharedPlaying : false;
+    becomeOutput({ deferPush: true }).then((ok) => {
+      if (!ok) return;
+      if (wasPlaying) localPause();
+      else localPlay();
+    });
     return;
   }
-  const cur = currentTrack();
-  if (p.playing) { audio.pause(); return; }
-  if (!cur) {
-    if (p.queue.length) loadTrack(Math.max(0, p.index), true, { startAt: p.currentTime || 0 });
-    else { toast('Search for a song to start listening.', '', 'search'); navigate('/search'); }
-    return;
-  }
-  if (state.video.open) closeVideo();
-  if (p.loadedId !== cur.id) {
-    loadTrack(p.index, true, { startAt: p.currentTime || 0 });
-    return;
-  }
-  if (audio.ended || (p.duration > 0 && p.currentTime >= p.duration - 0.05 && !p.playing)) {
-    try { audio.currentTime = 0; p.currentTime = 0; } catch { /* ignore */ }
-  }
-  p.loading = true;
-  updatePlayerUI();
-  attemptPlay();
+  if (p.playing) { localPause(); return; }
+  localPlay();
 }
 
 export function nextTrack(auto = false) {
@@ -556,12 +573,8 @@ export function nextTrack(auto = false) {
     jamOwnerAction('next');
     return true;
   }
-  if (remoteControlActive()) {
-    sendSharedControl('next');
-    return true;
-  }
   if (sharedDeviceMode() && !state.devices.isOutput) {
-    becomeOutput().then((ok) => { if (ok) nextTrack(auto); });
+    becomeOutput({ deferPush: true }).then((ok) => { if (ok) nextTrack(auto); });
     return true;
   }
   const cur = currentTrack();
@@ -599,17 +612,14 @@ export function prevTrack() {
     jamOwnerAction('prev');
     return;
   }
-  if (remoteControlActive()) {
-    sendSharedControl('previous');
-    return;
-  }
   if (sharedDeviceMode() && !state.devices.isOutput) {
-    becomeOutput().then((ok) => { if (ok) prevTrack(); });
+    becomeOutput({ deferPush: true }).then((ok) => { if (ok) prevTrack(); });
     return;
   }
   const cur = currentTrack();
   if (!cur) return;
-  if ((p.loadedId === cur.id ? audio.currentTime : p.currentTime) > 3.5) { seekTo(0); return; }
+  const now = p.loadedId === cur.id && audio.readyState >= 1 ? audio.currentTime : (p.currentTime || 0);
+  if (now > 3.5) { seekTo(0); return; }
   const pos = p.order.indexOf(p.index);
   let target = p.index;
   if (pos > 0) target = p.order[pos - 1];
@@ -657,19 +667,19 @@ export function seekTo(seconds) {
     jamOwnerAction('seek', { position: target });
     return;
   }
-  if (remoteControlActive()) {
-    sendSharedControl('seek', { position: target });
-    return;
-  }
   if (sharedDeviceMode() && !state.devices.isOutput) {
-    becomeOutput().then((ok) => { if (ok) seekTo(target); });
+    becomeOutput({ deferPush: true }).then((ok) => { if (ok) seekTo(target); });
     return;
   }
   if (p.loadedId !== cur.id) {
     loadTrack(p.index, true, { startAt: target });
     return;
   }
-  try { audio.currentTime = target; } catch { /* ignore */ }
+  if (audio.readyState >= 1) {
+    try { audio.currentTime = target; } catch { p.pendingSeek = target; }
+  } else {
+    p.pendingSeek = target;
+  }
   p.currentTime = target;
   updateProgressUI();
   highlightLyrics();
@@ -1674,9 +1684,10 @@ function syncOutputToShared(track, position, duration, playing, force) {
   updateTransportUI();
 }
 
-function applySharedEnvelope(data, { skipPlayback = false } = {}) {
+function applySharedEnvelope(data, { skipPlayback = false, deferPush = false } = {}) {
   if (!data || typeof data !== 'object') return false;
   const dev = state.devices;
+  const wasOutput = dev.isOutput;
   dev.list = Array.isArray(data.devices) ? data.devices : [];
   dev.outputs = Array.isArray(data.outputs) ? data.outputs : [];
   const isOutput = data.is_output === true || dev.outputs.includes(dev.id);
@@ -1685,13 +1696,19 @@ function applySharedEnvelope(data, { skipPlayback = false } = {}) {
   dev.sharedActive = data.active === true;
   dev.sharedPlaying = dev.sharedActive && data.is_playing === true;
   updateDeviceIndicators();
+  if (!isOutput && wasOutput) {
+    // Another device took over. Drop any pending takeover of our own so this
+    // device stays silent until it presses a control again.
+    pendingLocalTrackId = '';
+    localSelectionAt = 0;
+  }
   if (skipPlayback) return becameOutput;
   if (!sharedDeviceMode()) return becameOutput;
   if (!dev.sharedActive || !data.track || !data.track.id) {
     if (isOutput) {
       const wasReady = dev.sharedReady;
       dev.sharedReady = true;
-      if (!wasReady) pushRemoteState(true);
+      if (!wasReady && !deferPush) pushRemoteState(true);
     }
     return becameOutput;
   }
@@ -1714,12 +1731,12 @@ function applySharedEnvelope(data, { skipPlayback = false } = {}) {
     if (isFreshLocalSelection()) {
       // A song picked on this device wins over an older shared song.
       dev.sharedReady = true;
-      pushRemoteState(true);
+      if (!deferPush) pushRemoteState(true);
     } else {
       if (Array.isArray(data.queue) && data.queue.length) applySharedQueue(data);
       syncOutputToShared(track, position, duration, playing, true);
       dev.sharedReady = true;
-      pushRemoteState(true);
+      if (!deferPush) pushRemoteState(true);
     }
   } else {
     syncOutputToShared(track, position, duration, playing, false);
@@ -1727,21 +1744,7 @@ function applySharedEnvelope(data, { skipPlayback = false } = {}) {
   return becameOutput;
 }
 
-async function sendSharedControl(action, extra = {}) {
-  try {
-    const response = await fetch('/api/remote/control', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ action, ...extra, device_id: getDeviceIdentity().id }),
-    });
-    if (!response.ok) return false;
-    window.setTimeout(syncSharedOnce, 250);
-    return true;
-  } catch { return false; }
-}
-
-async function becomeOutput({ skipPlayback = false } = {}) {
+async function becomeOutput({ skipPlayback = false, deferPush = false } = {}) {
   const dev = getDeviceIdentity();
   const post = () => fetch('/api/remote/outputs', {
     method: 'POST',
@@ -1759,7 +1762,7 @@ async function becomeOutput({ skipPlayback = false } = {}) {
     if (!response.ok) return false;
     const data = await response.json().catch(() => null);
     if (!data) return false;
-    applySharedEnvelope(data, { skipPlayback });
+    applySharedEnvelope(data, { skipPlayback, deferPush });
     state.devices.isOutput = true;
     state.devices.sharedReady = true;
     updateDeviceIndicators();
@@ -1863,6 +1866,7 @@ export async function toggleOutputDevice(deviceId) {
 }
 
 function runRemoteAction(action, position) {
+  if (action === 'sync') { syncSharedOnce(); return; }
   if (action === 'previous') prevTrack();
   else if (action === 'next') nextTrack();
   else if (action === 'toggle') togglePlay();

@@ -326,33 +326,55 @@ impl RemoteHub {
             Err(_) => return false,
         };
         inner.prune(now);
-        let account = match inner.accounts.get_mut(account_id) {
-            Some(account) => account,
-            None => return false,
-        };
-        match selection {
-            Ok(ids) => {
-                account.outputs.clear();
-                for id in ids {
-                    if account.devices.contains_key(&id) {
-                        account.outputs.insert(id);
+        let mut removed_tokens = Vec::new();
+        {
+            let account = match inner.accounts.get_mut(account_id) {
+                Some(account) => account,
+                None => return false,
+            };
+            let before: BTreeSet<String> = account.outputs.clone();
+            match selection {
+                Ok(ids) => {
+                    account.outputs.clear();
+                    for id in ids {
+                        if account.devices.contains_key(&id) {
+                            account.outputs.insert(id);
+                        }
+                    }
+                }
+                Err((id, enabled)) => {
+                    if !account.devices.contains_key(&id) {
+                        return false;
+                    }
+                    if enabled { account.outputs.insert(id); } else { account.outputs.remove(&id); }
+                }
+            }
+            for id in before {
+                if !account.outputs.contains(&id) {
+                    if let Some(device) = account.devices.get(&id) {
+                        removed_tokens.push(device.token.clone());
                     }
                 }
             }
-            Err((id, enabled)) => {
-                if !account.devices.contains_key(&id) {
-                    return false;
+            if account.outputs.is_empty() {
+                if let Some(state) = account.state.as_mut() {
+                    let pos = state.position_at(now);
+                    state.position = pos;
+                    state.is_playing = false;
+                    state.updated_at = now;
                 }
-                if enabled { account.outputs.insert(id); } else { account.outputs.remove(&id); }
             }
         }
-        if account.outputs.is_empty() {
-            if let Some(state) = account.state.as_mut() {
-                let pos = state.position_at(now);
-                state.position = pos;
-                state.is_playing = false;
-                state.updated_at = now;
+        // Tell devices that lost output to sync now, so they go silent at once.
+        let mut queued = false;
+        for token in removed_tokens {
+            if let Some(slot) = inner.slots.get_mut(&token) {
+                slot.pending.push_back(RemoteCommand { action: "sync".to_string(), position: None });
+                queued = true;
             }
+        }
+        if queued {
+            self.wake.notify_all();
         }
         true
     }
