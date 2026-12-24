@@ -33,6 +33,7 @@ let activeAudioBlobUrl = '';
 let audioSourceSeq = 0;
 const prefetchInFlight = new Set();
 const audioBlobMemory = new Map();
+const audioCacheState = new Map();
 
 function openAudioDb() {
   if (!('indexedDB' in window)) return Promise.resolve(null);
@@ -82,6 +83,56 @@ function audioCacheDelete(id) {
   return audioDbRequest('readwrite', (store) => store.delete(id));
 }
 
+function audioCacheKeys() {
+  return openAudioDb().then((db) => new Promise((resolve) => {
+    if (!db) { resolve([]); return; }
+    try {
+      const tx = db.transaction(AUDIO_STORE, 'readonly');
+      const request = tx.objectStore(AUDIO_STORE).getAllKeys();
+      tx.oncomplete = () => resolve(Array.isArray(request.result) ? request.result : []);
+      tx.onerror = () => resolve([]);
+      tx.onabort = () => resolve([]);
+    } catch { resolve([]); }
+  }));
+}
+
+function cachePercentFor(id) {
+  const value = audioCacheState.get(id);
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : 0;
+}
+
+function setAudioCachePercent(id, percent) {
+  if (!id) return;
+  audioCacheState.set(id, Math.max(0, Math.min(100, Math.round(percent))));
+  updateQueueCacheUI(id);
+}
+
+function updateQueueCacheUI(onlyId = '') {
+  for (const box of $$('.queue-cache[data-track-id]')) {
+    const id = box.dataset.trackId || '';
+    if (onlyId && id !== onlyId) continue;
+    const percent = cachePercentFor(id);
+    const saving = prefetchInFlight.has(id);
+    const label = box.querySelector('.cache-pct');
+    if (label) label.textContent = `${percent}% cached`;
+    const button = box.querySelector('.cache-btn');
+    if (button) {
+      button.disabled = percent >= 100 || saving;
+      button.textContent = percent >= 100 ? 'Saved' : saving ? 'Saving…' : 'Cache';
+      button.title = percent >= 100 ? 'Saved on this device' : saving ? 'Saving on this device' : 'Save this song on this device';
+      button.setAttribute('aria-label', percent >= 100 ? 'Saved on this device' : saving ? 'Saving on this device' : 'Cache this song on this device');
+    }
+  }
+}
+
+async function loadAudioCacheIndex() {
+  const keys = await audioCacheKeys();
+  for (const id of keys) {
+    if (!prefetchInFlight.has(id)) audioCacheState.set(id, 100);
+  }
+  updateQueueCacheUI();
+}
+
 function streamPathFor(trackId) {
   const params = new URLSearchParams();
   const accountId = state.account && state.account.id;
@@ -99,8 +150,12 @@ function upcomingTracks(count = PREFETCH_COUNT) {
   const limit = p.repeat === 'all' ? Math.min(count, Math.max(0, len - 1)) : count;
   for (let step = 1; step <= limit; step += 1) {
     let pos = currentPos + step;
-    if (pos >= len) pos %= len;
+    if (pos >= len) {
+      if (p.repeat !== 'all') break;
+      pos %= len;
+    }
     const index = p.order[pos];
+    if (index === p.index) continue;
     const track = p.queue[index];
     if (!track || !track.id) continue;
     if (!result.some((item) => item.id === track.id)) result.push(track);
@@ -132,28 +187,74 @@ async function pruneAudioCache() {
   if (items.length <= MAX_CACHED_AUDIO) return;
   items.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
   const extras = items.slice(MAX_CACHED_AUDIO).filter((item) => !keep.has(item.id));
-  for (const item of extras) await audioCacheDelete(item.id);
+  for (const item of extras) {
+    await audioCacheDelete(item.id);
+    audioCacheState.delete(item.id);
+    audioBlobMemory.delete(item.id);
+    updateQueueCacheUI(item.id);
+  }
 }
 
-async function prefetchTrack(track) {
+async function prefetchTrack(track, { manual = false } = {}) {
   if (!track || !track.id || prefetchInFlight.has(track.id)) return;
+  const title = track.title || 'This song';
   prefetchInFlight.add(track.id);
+  updateQueueCacheUI(track.id);
   try {
     const existing = await audioCacheGet(track.id);
     if (existing) {
       audioBlobMemory.set(track.id, existing);
+      setAudioCachePercent(track.id, 100);
+      if (manual) toast(`"${title}" is already saved on this device.`, '', 'check');
       return;
     }
     const response = await fetch(streamPathFor(track.id), { credentials: 'same-origin', cache: 'no-store' });
-    if (!response.ok) return;
-    const blob = await response.blob();
-    if (!blob || blob.size === 0) return;
+    if (!response.ok) {
+      if (manual) toast(`Could not save "${title}".`, 'error');
+      return;
+    }
+    const total = Number(response.headers.get('content-length')) || 0;
+    let blob;
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) break;
+        const chunk = step.value;
+        if (!chunk) continue;
+        chunks.push(chunk);
+        received += chunk.length || 0;
+        const percent = total > 0 ? Math.min(99, Math.floor((received / total) * 100)) : 50;
+        setAudioCachePercent(track.id, percent);
+      }
+      blob = new Blob(chunks, { type: response.headers.get('content-type') || 'audio/mp4' });
+    } else {
+      blob = await response.blob();
+    }
+    if (!blob || blob.size === 0) {
+      if (manual) toast(`Could not save "${title}".`, 'error');
+      return;
+    }
     audioBlobMemory.set(track.id, blob);
     await audioCachePut(track.id, blob);
+    setAudioCachePercent(track.id, 100);
     await pruneAudioCache();
-  } catch { /* Offline or blocked: try again when the song changes. */ } finally {
+    if (manual) toast(`Saved "${title}" on this device.`, '', 'check');
+  } catch {
+    /* Offline or blocked: try again when the song changes. */
+    if (manual) toast(`Could not save "${title}".`, 'error');
+  } finally {
     prefetchInFlight.delete(track.id);
+    updateQueueCacheUI(track.id);
   }
+}
+
+export async function cacheTrackById(trackId) {
+  if (!trackId) return;
+  const track = p.queue.find((item) => item && item.id === trackId) || { id: trackId, title: 'This song' };
+  await prefetchTrack(track, { manual: true });
 }
 
 function prefetchUpcoming() {
@@ -1421,11 +1522,19 @@ function queueRowHTML(entry, position) {
   const draggable = !entry.current && !p.shuffle;
   const actions = entry.current ? '' : `<button class="icon-btn" data-action="queue-remove" data-index="${entry.index}" title="Remove from queue" aria-label="Remove from queue">${icon('close')}</button>`;
   const handle = draggable ? `<span class="drag-handle" title="Drag to reorder">${icon('queue')}</span>` : '';
+  const percent = cachePercentFor(track.id);
+  const saving = prefetchInFlight.has(track.id);
+  const cacheLabel = percent >= 100 ? 'Saved' : saving ? 'Saving…' : 'Cache';
+  const cacheTitle = percent >= 100 ? 'Saved on this device' : saving ? 'Saving on this device' : 'Save this song on this device';
   return `<div class="queue-row${entry.current ? ' current' : ''}" data-index="${entry.index}" data-action="queue-play"${draggable ? ' draggable="true"' : ''}>
     ${handle}
     <span class="q-index">${entry.current ? icon('volume') : position}</span>
     <span class="track-art art-wrap">${artContents(track)}</span>
     <span class="q-text"><span class="q-title">${esc(track.title || 'Untitled')}</span><span class="q-sub">${esc(track.artist || '')}${track.album?.name ? ` · ${esc(track.album.name)}` : ''}</span></span>
+    <span class="queue-cache" data-track-id="${esc(track.id)}">
+      <span class="cache-pct">${percent}% cached</span>
+      <button class="cache-btn" type="button" data-action="cache-track" data-id="${esc(track.id)}" title="${cacheTitle}" aria-label="${cacheTitle}"${percent >= 100 || saving ? ' disabled' : ''}>${cacheLabel}</button>
+    </span>
     <span class="q-actions">${actions}</span>
   </div>`;
 }
@@ -2074,3 +2183,4 @@ export function startRemoteBridge() {
 
 setupMediaSession();
 updatePlayerUI();
+loadAudioCacheIndex();

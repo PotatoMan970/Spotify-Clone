@@ -24,7 +24,7 @@ export const els = {
 export const state = {
   route: { name: 'home', id: '', query: {} },
   ready: false,
-  version: '1.0.1',
+  version: '1.0.2',
   account: null,
   accounts: [],
   library: null,

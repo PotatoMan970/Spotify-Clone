@@ -13,7 +13,7 @@ import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
   setVolume, toggleMute, removeQueueIndex, clearQueue, moveQueue, openNp, closeNp, setNpTab,
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
-  changeLyricOffset, toggleLyricsFollow, seekToLyric,
+  changeLyricOffset, toggleLyricsFollow, seekToLyric, cacheTrackById,
 } from './player.js';
 import { renderJamPage, hostJam, joinJam, leaveJam, endJam, kickJamMember, restoreSavedJam } from './jam.js';
 import {
@@ -692,6 +692,7 @@ async function handleAction(el) {
       break;
     }
     case 'queue-remove': removeQueueIndex(Number(el.dataset.index)); break;
+    case 'cache-track': await cacheTrackById(id); break;
     case 'clear-queue': clearQueue(); break;
     case 'start-radio': await startRadio(); break;
     case 'play-radio': playRadioAt(0); break;

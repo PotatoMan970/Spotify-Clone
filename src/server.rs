@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,

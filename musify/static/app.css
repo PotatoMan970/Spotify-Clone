@@ -590,6 +590,11 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .queue-row .q-title { font-size: 14px; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-row.current .q-title { color: var(--accent); }
 .queue-row .q-sub { font-size: 12px; color: rgba(255,255,255,.65); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-row .queue-cache { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.queue-row .cache-pct { font-size: 11px; color: rgba(255,255,255,.6); white-space: nowrap; text-align: right; }
+.queue-row .cache-btn { border: 1px solid var(--border); background: rgba(255,255,255,.06); color: #fff; border-radius: 999px; padding: 3px 8px; font-size: 11px; font-weight: 600; line-height: 1.2; cursor: pointer; white-space: nowrap; }
+.queue-row .cache-btn:hover:not(:disabled) { background: rgba(255,255,255,.16); }
+.queue-row .cache-btn:disabled { opacity: .55; cursor: default; }
 .queue-row .q-actions { display: flex; align-items: center; gap: 0; opacity: 0; }
 .queue-row:hover .q-actions, .queue-row:focus-within .q-actions { opacity: 1; }
 .queue-row .icon-btn { width: 28px; height: 28px; color: rgba(255,255,255,.65); }
