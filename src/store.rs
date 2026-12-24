@@ -146,6 +146,12 @@ impl Backend {
                             account.set("passwordHash", s(stored));
                         }
                     }
+                    if let Some(avatar) = item.get("avatar").and_then(|v| v.as_str()) {
+                        let expected = format!("/api/accounts/{}/avatar", id);
+                        if avatar == expected || avatar.starts_with(&format!("{}?v=", expected)) {
+                            account.set("avatar", s(avatar));
+                        }
+                    }
                     accounts.push(account);
                 }
             }
@@ -377,6 +383,50 @@ impl Backend {
         self.accounts[index].set("name", s(clean));
         self.save_accounts()?;
         Ok(public_account(&self.accounts[index]))
+    }
+
+    pub fn set_avatar(&mut self, account_id: &str, data_url: &str) -> Result<Value, AppError> {
+        let index = self.accounts.iter().position(|account| account.get("id").and_then(|v| v.as_str()) == Some(account_id))
+            .ok_or_else(|| AppError::not_found("account not found"))?;
+        let folder = self.accounts_root.join(account_id);
+        for ext in ["png", "jpg", "webp"] {
+            let _ = fs::remove_file(folder.join(format!("avatar.{}", ext)));
+        }
+        let trimmed = data_url.trim();
+        if trimmed.is_empty() {
+            self.accounts[index].remove("avatar");
+            self.save_accounts()?;
+            return Ok(public_account(&self.accounts[index]));
+        }
+        let (mime, payload) = trimmed.split_once(',').ok_or_else(|| AppError::bad_request("invalid image data"))?;
+        let ext = match mime.trim().to_lowercase().as_str() {
+            "data:image/png;base64" => "png",
+            "data:image/jpeg;base64" | "data:image/jpg;base64" => "jpg",
+            "data:image/webp;base64" => "webp",
+            _ => return Err(AppError::bad_request("use a PNG, JPEG or WebP image")),
+        };
+        let bytes = decode_base64(payload).ok_or_else(|| AppError::bad_request("invalid image data"))?;
+        if bytes.is_empty() || bytes.len() > 1_500_000 {
+            return Err(AppError::bad_request("image must be 1.5 MB or smaller"));
+        }
+        fs::create_dir_all(&folder).map_err(|err| AppError::internal(format!("could not save image: {}", err)))?;
+        fs::write(folder.join(format!("avatar.{}", ext)), &bytes).map_err(|err| AppError::internal(format!("could not save image: {}", err)))?;
+        let version = hex_encode(&random_bytes(4));
+        let url = format!("/api/accounts/{}/avatar?v={}", account_id, version);
+        self.accounts[index].set("avatar", s(url));
+        self.save_accounts()?;
+        Ok(public_account(&self.accounts[index]))
+    }
+
+    pub fn avatar_path(&self, account_id: &str) -> Option<PathBuf> {
+        let folder = self.accounts_root.join(account_id);
+        for ext in ["png", "jpg", "webp"] {
+            let candidate = folder.join(format!("avatar.{}", ext));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     pub fn delete_account(&mut self, account_id: &str) -> Result<(), AppError> {
@@ -907,6 +957,30 @@ impl Backend {
         summary.set("thumbnailUrl", s(thumb));
         summary
     }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    for ch in input.bytes() {
+        let value = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn public_account(account: &Value) -> Value {

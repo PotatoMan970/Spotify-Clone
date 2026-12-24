@@ -129,7 +129,7 @@ function homeHTML(data) {
   return `<div class="page home-page">
     <div class="home-head">
       <div><p class="eyebrow">YouTube Music catalogue</p><h1 class="page-title">${greeting()}</h1></div>
-      <button class="pill-btn" type="button" data-action="reload-home">${icon('radio')}<span>Refresh</span></button>
+      <button class="pill-btn" type="button" data-action="full-refresh">${icon('radio')}<span>Refresh</span></button>
     </div>
     ${body}
   </div>`;

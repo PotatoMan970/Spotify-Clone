@@ -24,6 +24,7 @@ export const els = {
 export const state = {
   route: { name: 'home', id: '', query: {} },
   ready: false,
+  version: '1.0.1',
   account: null,
   accounts: [],
   library: null,
@@ -238,13 +239,26 @@ export function accountHeaders(extra = {}) {
   return { ...extra };
 }
 
+export function accountAvatarHTML(account, extraClass = '') {
+  const name = (account && account.name) || '?';
+  const initial = String(name).trim().charAt(0).toUpperCase() || '?';
+  const avatar = account && account.avatar;
+  const cls = extraClass ? `avatar ${extraClass}` : 'avatar';
+  if (avatar) return `<span class="${cls}"><img src="${esc(avatar)}" alt=""></span>`;
+  return `<span class="${cls}">${esc(initial)}</span>`;
+}
+
 export function refreshAccountUI() {
   const account = state.account;
   if (!account) return;
   const button = $('.profile-btn');
   if (button) button.setAttribute('aria-label', `Account: ${account.name}. Open account`);
   const avatar = button && button.querySelector('.avatar');
-  if (avatar) avatar.textContent = String(account.name || '?').trim().charAt(0).toUpperCase() || '?';
+  if (avatar) {
+    avatar.innerHTML = account.avatar
+      ? `<img src="${esc(account.avatar)}" alt="">`
+      : esc(String(account.name || '?').trim().charAt(0).toUpperCase() || '?');
+  }
   if (button) button.querySelectorAll('.profile-name').forEach((node) => { node.textContent = account.name; });
 }
 
@@ -609,7 +623,6 @@ export function openProfileModal() {
   if (!account) return;
   const id = esc(account.id);
   const name = esc(account.name || 'Account');
-  const initial = esc(String(account.name || '?').trim().charAt(0).toUpperCase() || '?');
   const hasPassword = !!account.hasPassword;
   const currentField = hasPassword
     ? `<label class="field-label" for="account-current-password">Current password</label>
@@ -619,9 +632,14 @@ export function openProfileModal() {
     <div class="modal-head"><div><span class="eyebrow">Server account</span><h3>${name}</h3></div><button class="icon-btn" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
     <div class="modal-body">
       <div class="account-self">
-        <span class="avatar account-avatar">${initial}</span>
+        ${accountAvatarHTML(account, 'account-avatar')}
         <div class="account-info"><strong>${name}</strong><small>Signed in · ${hasPassword ? 'password set' : 'no password yet'}</small></div>
         <span class="account-check">${icon('check')}</span>
+      </div>
+      <div class="avatar-edit-row">
+        <input id="account-avatar-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        <button class="pill-btn" type="button" data-action="pick-avatar">${icon('edit')}<span>${account.avatar ? 'Change photo' : 'Add photo'}</span></button>
+        ${account.avatar ? `<button class="pill-btn" type="button" data-action="remove-avatar">${icon('trash')}<span>Remove photo</span></button>` : ''}
       </div>
       <p class="modal-note">Your account and library are stored on this Musify server. Sign in with the same name and password on your phone or another browser. Both devices stay signed in at the same time.</p>
       <form id="account-password-form" class="account-form" autocomplete="off">
@@ -636,6 +654,7 @@ export function openProfileModal() {
         <button class="pill-btn" type="button" data-action="sign-out">${icon('user')}<span>Sign out</span></button>
         <button class="pill-btn danger" type="button" data-action="delete-account" data-id="${id}">${icon('trash')}<span>Delete account</span></button>
       </div>
+      <p class="account-version">Musify v${esc(state.version || '')}</p>
     </div>
     <div class="modal-foot"><button class="pill-btn" type="button" data-action="close-modal">Close</button></div>
   </div>`);

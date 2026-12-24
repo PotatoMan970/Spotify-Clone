@@ -22,6 +22,144 @@ let lastDeviceModalSig = '';
 let pendingLocalTrackId = '';
 let localSelectionAt = 0;
 
+// ── Offline audio cache ─────────────────────────────────────────────────────
+// Keep the next songs on this device so playback continues if the network drops.
+const AUDIO_DB_NAME = 'musify-offline-audio';
+const AUDIO_STORE = 'audio';
+const PREFETCH_COUNT = 2;
+const MAX_CACHED_AUDIO = 10;
+let audioDbPromise = null;
+let activeAudioBlobUrl = '';
+let audioSourceSeq = 0;
+const prefetchInFlight = new Set();
+const audioBlobMemory = new Map();
+
+function openAudioDb() {
+  if (!('indexedDB' in window)) return Promise.resolve(null);
+  if (audioDbPromise) return audioDbPromise;
+  audioDbPromise = new Promise((resolve) => {
+    try {
+      const request = indexedDB.open(AUDIO_DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(AUDIO_STORE)) db.createObjectStore(AUDIO_STORE, { keyPath: 'id' });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+  return audioDbPromise;
+}
+
+function audioDbRequest(mode, action) {
+  return openAudioDb().then((db) => new Promise((resolve) => {
+    if (!db) { resolve(null); return; }
+    try {
+      const tx = db.transaction(AUDIO_STORE, mode);
+      const request = action(tx.objectStore(AUDIO_STORE));
+      tx.oncomplete = () => resolve(request ? request.result : null);
+      tx.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch { resolve(null); }
+  }));
+}
+
+async function audioCacheGet(id) {
+  if (!id) return null;
+  const entry = await audioDbRequest('readonly', (store) => store.get(id));
+  return entry && entry.blob instanceof Blob && entry.blob.size > 0 ? entry.blob : null;
+}
+
+function audioCachePut(id, blob) {
+  return audioDbRequest('readwrite', (store) => store.put({ id, blob, savedAt: Date.now() }));
+}
+
+function audioCacheAll() {
+  return audioDbRequest('readonly', (store) => store.getAll()).then((items) => Array.isArray(items) ? items : []);
+}
+
+function audioCacheDelete(id) {
+  return audioDbRequest('readwrite', (store) => store.delete(id));
+}
+
+function streamPathFor(trackId) {
+  const params = new URLSearchParams();
+  const accountId = state.account && state.account.id;
+  if (accountId) params.set('account', accountId);
+  const suffix = params.toString();
+  return `/api/stream/${encodeURIComponent(trackId)}${suffix ? `?${suffix}` : ''}`;
+}
+
+function upcomingTracks(count = PREFETCH_COUNT) {
+  const result = [];
+  if (!p.queue.length || p.index < 0) return result;
+  const len = p.order.length;
+  const currentPos = p.order.indexOf(p.index);
+  if (currentPos < 0 || !len) return result;
+  const limit = p.repeat === 'all' ? Math.min(count, Math.max(0, len - 1)) : count;
+  for (let step = 1; step <= limit; step += 1) {
+    let pos = currentPos + step;
+    if (pos >= len) pos %= len;
+    const index = p.order[pos];
+    const track = p.queue[index];
+    if (!track || !track.id) continue;
+    if (!result.some((item) => item.id === track.id)) result.push(track);
+  }
+  return result;
+}
+
+function cachedAudioBlobNow(trackId) {
+  const blob = audioBlobMemory.get(trackId);
+  return blob instanceof Blob && blob.size > 0 ? blob : null;
+}
+
+function startBlobAudio(trackId) {
+  if (activeAudioBlobUrl) {
+    try { URL.revokeObjectURL(activeAudioBlobUrl); } catch { /* ignore */ }
+    activeAudioBlobUrl = '';
+  }
+  const blob = cachedAudioBlobNow(trackId);
+  if (!blob) return '';
+  activeAudioBlobUrl = URL.createObjectURL(blob);
+  return activeAudioBlobUrl;
+}
+
+async function pruneAudioCache() {
+  const keep = new Set(upcomingTracks(PREFETCH_COUNT).map((track) => track.id));
+  const current = currentTrack();
+  if (current && current.id) keep.add(current.id);
+  const items = await audioCacheAll();
+  if (items.length <= MAX_CACHED_AUDIO) return;
+  items.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  const extras = items.slice(MAX_CACHED_AUDIO).filter((item) => !keep.has(item.id));
+  for (const item of extras) await audioCacheDelete(item.id);
+}
+
+async function prefetchTrack(track) {
+  if (!track || !track.id || prefetchInFlight.has(track.id)) return;
+  prefetchInFlight.add(track.id);
+  try {
+    const existing = await audioCacheGet(track.id);
+    if (existing) {
+      audioBlobMemory.set(track.id, existing);
+      return;
+    }
+    const response = await fetch(streamPathFor(track.id), { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) return;
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) return;
+    audioBlobMemory.set(track.id, blob);
+    await audioCachePut(track.id, blob);
+    await pruneAudioCache();
+  } catch { /* Offline or blocked: try again when the song changes. */ } finally {
+    prefetchInFlight.delete(track.id);
+  }
+}
+
+function prefetchUpcoming() {
+  for (const track of upcomingTracks(PREFETCH_COUNT)) prefetchTrack(track);
+}
+
 function detectDeviceName() {
   const ua = navigator.userAgent || '';
   if (/iPhone/.test(ua)) return 'iPhone';
@@ -133,9 +271,14 @@ export function restorePlayer(saved) {
   // Always stop the previous audio first (profile switch and first boot).
   clearTimeout(persistTimer);
   persistTimer = null;
+  audioSourceSeq += 1;
   try { audio.pause(); } catch { /* not loaded yet */ }
   audio.removeAttribute('src');
   audio.load();
+  if (activeAudioBlobUrl) {
+    try { URL.revokeObjectURL(activeAudioBlobUrl); } catch { /* ignore */ }
+    activeAudioBlobUrl = '';
+  }
   els.app.classList.remove('is-playing');
   state.np.lyrics = null;
   state.np.lyricIndex = -1;
@@ -247,9 +390,15 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true, localI
   if (accountId) params.set('account', accountId);
   if (isRetry) params.set('retry', String(p.errorRetries));
   const suffix = params.toString();
-  audio.src = `/api/stream/${encodeURIComponent(track.id)}${suffix ? `?${suffix}` : ''}`;
+  const networkSrc = `/api/stream/${encodeURIComponent(track.id)}${suffix ? `?${suffix}` : ''}`;
+  audioSourceSeq += 1;
+  // Use the copy saved on this device when it exists, so the song also plays
+  // with no network. Otherwise stream it from the server.
+  const cachedSrc = startBlobAudio(track.id);
+  audio.src = cachedSrc || networkSrc;
   audio.load();
   if (autoplay) attemptPlay();
+  prefetchUpcoming();
   updatePlayerUI();
   updateCurrentRows();
   if (autoplay && !isRetry && !(state.jam.active && state.jam.role !== 'owner')) recordRecent(track);
@@ -280,6 +429,7 @@ audio.addEventListener('play', () => {
   updatePlayerUI();
   updateMediaSession();
   markLocalChange();
+  prefetchUpcoming();
 });
 
 audio.addEventListener('pause', () => {
@@ -345,10 +495,24 @@ audio.addEventListener('ended', () => {
   loadTrack(target, true);
 });
 
-audio.addEventListener('error', () => {
+audio.addEventListener('error', async () => {
   const cur = currentTrack();
   if (!cur || p.loadedId !== cur.id || !audio.getAttribute('src')) return;
   if (state.video.open) return;
+  // If the network failed, try the copy saved on this device before giving up.
+  if (!String(audio.src || '').startsWith('blob:')) {
+    const blob = await audioCacheGet(cur.id);
+    if (blob && p.loadedId === cur.id && currentTrack() && currentTrack().id === cur.id && audio.getAttribute('src')) {
+      audioBlobMemory.set(cur.id, blob);
+      const blobSrc = startBlobAudio(cur.id);
+      if (blobSrc) {
+        audio.src = blobSrc;
+        audio.load();
+        attemptPlay();
+        return;
+      }
+    }
+  }
   if (p.errorRetries < 1) {
     p.errorRetries += 1;
     const position = p.currentTime || 0;
@@ -638,6 +802,7 @@ export function toggleShuffle() {
   buildOrder();
   updatePlayerUI();
   persistStateSoon();
+  prefetchUpcoming();
   if (state.np.open && state.np.tab === 'queue') renderNpTab();
   toast(p.shuffle ? 'Shuffle on' : 'Shuffle off', '', 'shuffle', 1500);
 }
@@ -650,6 +815,7 @@ export function cycleRepeat() {
   p.repeat = { off: 'all', all: 'one', one: 'off' }[p.repeat] || 'off';
   updatePlayerUI();
   persistStateSoon();
+  prefetchUpcoming();
   toast(p.repeat === 'off' ? 'Repeat off' : p.repeat === 'all' ? 'Repeat queue' : 'Repeat one song', '', 'repeat', 1500);
 }
 
@@ -1578,6 +1744,7 @@ function applySharedQueue(data) {
   if (state.np.open && state.np.tab === 'queue') renderNpTab();
   updatePlayerUI();
   updateCurrentRows();
+  prefetchUpcoming();
 }
 
 function mirrorSharedTrack(track, position, duration, playing) {

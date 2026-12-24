@@ -387,6 +387,7 @@ async function handleAuthForm(form) {
     const data = await apiFetch(`/api/auth/${mode}`, { method: 'POST', body: { name, password } });
     const account = data.account;
     if (!account) throw new Error('The server did not return the account.');
+    if (data.version) state.version = data.version;
     await startSignedIn(account);
     toast(mode === 'register' ? `Created account "${account.name}"` : `Signed in as ${account.name}`, '', 'check');
   } catch (error) {
@@ -394,6 +395,29 @@ async function handleAuthForm(form) {
   } finally {
     authSubmitting = false;
     if (button && button.isConnected) button.disabled = false;
+  }
+}
+
+async function fullRefresh() {
+  try { await persistStateNow(); } catch { /* best effort */ }
+  try {
+    if ('serviceWorker' in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(registrations.map((registration) => registration.unregister()));
+    }
+  } catch { /* ignore */ }
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key)));
+    }
+  } catch { /* ignore */ }
+  try {
+    const url = new URL(location.href);
+    url.searchParams.set('refresh', Date.now().toString(36));
+    location.replace(url.toString());
+  } catch {
+    location.reload();
   }
 }
 
@@ -482,6 +506,71 @@ function confirmDeleteAccount(account) {
   });
 }
 
+function readAvatarFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read that image.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('That file is not a valid image.'));
+      img.onload = () => {
+        const size = 256;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#181818';
+        ctx.fillRect(0, 0, size, size);
+        const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+        const sx = ((img.naturalWidth || img.width) - side) / 2;
+        const sy = ((img.naturalHeight || img.height) - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function saveAvatar(image, message) {
+  if (!state.account) return;
+  const id = state.account.id;
+  try {
+    const data = await apiFetch(`/api/accounts/${encodeURIComponent(id)}/avatar`, { method: 'PUT', body: { image } });
+    const account = data.account || state.account;
+    state.account = account;
+    state.accounts = [account];
+    refreshAccountUI();
+    openProfileModal();
+    toast(message, '', 'check');
+  } catch (error) {
+    toast(error.message || 'Could not save the profile picture.', 'error', null, 4200);
+  }
+}
+
+async function changeAvatarFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+    toast('Use a PNG, JPEG or WebP image.', 'error');
+    input.value = '';
+    return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    toast('Use an image smaller than 10 MB.', 'error');
+    input.value = '';
+    return;
+  }
+  try {
+    const image = await readAvatarFile(file);
+    await saveAvatar(image, 'Profile picture updated');
+  } catch (error) {
+    toast(error.message || 'Could not read that image.', 'error');
+  }
+  input.value = '';
+}
+
 // ── Click actions ───────────────────────────────────────────────────────────
 async function handleAction(el) {
   const action = el.dataset.action;
@@ -492,6 +581,7 @@ async function handleAction(el) {
     case 'history-forward': window.history.forward(); break;
     case 'goto-search': navigate('/search'); break;
     case 'reload-home': case 'retry-route': await renderRoute(); break;
+    case 'full-refresh': await fullRefresh(); break;
     case 'retry-search': await runSearch(state.search.query, state.search.filter); break;
     case 'reload-search-idle': state.moods = null; state.moodsError = null; renderSearchIdle(); break;
     case 'open-browse': navigate(`/browse?params=${encodeURIComponent(el.dataset.params || '')}&title=${encodeURIComponent(el.dataset.title || 'Browse')}`); break;
@@ -530,6 +620,12 @@ async function handleAction(el) {
       break;
     }
     case 'open-profile': openProfileModal(); break;
+    case 'pick-avatar': {
+      const input = $('#account-avatar-input');
+      if (input) input.click();
+      break;
+    }
+    case 'remove-avatar': await saveAvatar('', 'Profile picture removed'); break;
     case 'auth-tab': showAuthGate(el.dataset.mode === 'register' ? 'register' : 'login'); break;
     case 'sign-out': await signOut(); break;
     case 'rename-account': {
@@ -794,6 +890,8 @@ function bindEvents() {
     if (target.classList.contains('js-seek')) {
       if (!target.disabled) finishSeek(target);
       else state.seeking = false;
+    } else if (target.id === 'account-avatar-input') {
+      changeAvatarFile(target);
     } else if (target.id === 'library-sort' || target.id === 'side-playlist-sort') {
       state.libraryUI.sort = target.value;
       saveLibrarySort(target.value);
@@ -927,6 +1025,7 @@ async function boot() {
       showAuthGate('login');
       return;
     }
+    if (session.version) state.version = session.version;
     await startSignedIn(session.account);
   } catch (error) {
     els.view.innerHTML = `<div class="page">${emptyStateHTML({

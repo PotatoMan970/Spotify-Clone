@@ -17,7 +17,8 @@ use crate::store::Backend;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
-pub const VERSION: &str = "1.0.0-rust";
+// Bump this on every server change, and keep the client fallback in sync.
+pub const VERSION: &str = "1.0.1";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -923,6 +924,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
                 return Ok(json_response(200, obj(vec![
                     ("authenticated", b(account.is_some())),
                     ("account", account.unwrap_or(Value::Null)),
+                    ("version", s(VERSION)),
                 ]), headers));
             }
             ("register", "POST") => {
@@ -933,7 +935,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
                 let account = backend.create_account(&name, Some(password))?;
                 let account_id = account.get("id").and_then(|value| value.as_str()).unwrap_or("").to_string();
                 let token = backend.create_session(&account_id)?;
-                let payload = obj(vec![("authenticated", b(true)), ("account", account)]);
+                let payload = obj(vec![("authenticated", b(true)), ("account", account), ("version", s(VERSION))]);
                 return Ok(json_response(201, payload, vec![("Set-Cookie".to_string(), session_cookie(&token, false))]));
             }
             ("login", "POST") => {
@@ -958,7 +960,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
                     account
                 };
                 let token = backend.create_session(&account_id)?;
-                let payload = obj(vec![("authenticated", b(true)), ("account", account)]);
+                let payload = obj(vec![("authenticated", b(true)), ("account", account), ("version", s(VERSION))]);
                 return Ok(json_response(200, payload, vec![("Set-Cookie".to_string(), session_cookie(&token, false))]));
             }
             ("logout", "POST") => {
@@ -1008,6 +1010,46 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
             payload.set("downloads", b(false));
             payload.set("account", account);
             return Ok(Response::json(201, &payload));
+        }
+        if parts.len() == 4 && parts[3] == "avatar" {
+            let account_id = valid_id(&parts[2], "account id")?;
+            let token = session_token(req);
+            if token.is_empty() {
+                return Err(AppError::unauthorized("sign in required"));
+            }
+            if method == "GET" {
+                let mut backend = state.backend.lock().map_err(|_| AppError::internal("data lock failed"))?;
+                if backend.resolve_session(&token).is_none() {
+                    return Err(AppError::unauthorized("sign in required"));
+                }
+                let path = backend.avatar_path(&account_id).ok_or_else(|| AppError::not_found("no profile picture"))?;
+                let ext = path.extension().and_then(|value| value.to_str()).unwrap_or("png");
+                let content_type = match ext {
+                    "jpg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                };
+                let body = fs::read(&path).map_err(|_| AppError::not_found("no profile picture"))?;
+                return Ok(Response {
+                    status: 200,
+                    content_type: content_type.to_string(),
+                    headers: vec![("Cache-Control".to_string(), "private, max-age=3600".to_string())],
+                    body,
+                    file: None,
+                });
+            }
+            if method == "PUT" || method == "POST" {
+                let body = body_object(req)?;
+                let image = text_field(&body, "image");
+                let mut backend = state.backend.lock().map_err(|_| AppError::internal("data lock failed"))?;
+                let signed_in = backend.resolve_session(&token).ok_or_else(|| AppError::unauthorized("sign in required"))?;
+                if signed_in != account_id {
+                    return Err(AppError::forbidden("you can only change your own profile picture"));
+                }
+                let account = backend.set_avatar(&account_id, &image)?;
+                return Ok(Response::json(200, &obj(vec![("ok", b(true)), ("account", account)])));
+            }
+            return Err(AppError::not_found("not found"));
         }
         if parts.len() == 3 {
             let account_id = valid_id(&parts[2], "account id")?;
