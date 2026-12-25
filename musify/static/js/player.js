@@ -10,6 +10,8 @@ const audio = els.audio;
 const p = state.player;
 let persistTimer = null;
 let jamPlayAttemptAt = 0;
+let jamLocalActionAt = 0;
+let jamLastHardSeekAt = 0;
 const LYRIC_OFFSET_PREFIX = 'musify.lyrics.offset.';
 const DEVICE_POLL_MS = 1000;
 let deviceIdentity = null;
@@ -381,6 +383,7 @@ export function restorePlayer(saved) {
     activeAudioBlobUrl = '';
   }
   els.app.classList.remove('is-playing');
+  audio.playbackRate = 1;
   state.np.lyrics = null;
   state.np.lyricIndex = -1;
   state.np.radio = null;
@@ -486,6 +489,7 @@ function startAudio(index, startAt = 0, isRetry = false, autoplay = true, localI
   state.np.lyricIndex = -1;
   state.np.lyricsOffset = 0;
   audio.pause();
+  audio.playbackRate = 1;
   const params = new URLSearchParams();
   const accountId = state.account && state.account.id;
   if (accountId) params.set('account', accountId);
@@ -709,6 +713,7 @@ export function applyJamPlayback(jam) {
   p.source = source;
   state.np.radio = null;
   const expected = expectedJamPosition();
+  const owner = state.jam.role === 'owner';
   if (p.loadedId !== targetTrack.id) {
     startAudio(target, expected, false, !!jam.playing);
   } else {
@@ -717,25 +722,27 @@ export function applyJamPlayback(jam) {
       if (Number.isFinite(audio.duration) && audio.duration > 0) p.duration = audio.duration;
       const duration = p.duration || Number(targetTrack.duration) || 0;
       const clamped = duration > 0 ? Math.min(expected, Math.max(0, duration - 0.05)) : expected;
-      if (audio.readyState < 1) {
-        p.pendingSeek = clamped;
-        p.currentTime = clamped;
-      } else {
-        const drift = Math.abs((audio.currentTime || 0) - clamped);
-        if (drift > 0.75) {
-          try { audio.currentTime = clamped; } catch { p.pendingSeek = clamped; }
-          p.currentTime = clamped;
+      if (owner) {
+        // The owner's device is the clock. Never seek it to the server time.
+        audio.playbackRate = 1;
+        if (now - jamLocalActionAt > 1500) {
+          if (jam.playing) {
+            if (audio.readyState < 1) {
+              p.pendingSeek = clamped;
+              p.currentTime = clamped;
+            }
+            if (audio.paused && !audio.ended && now - jamPlayAttemptAt > 2000) {
+              jamPlayAttemptAt = now;
+              attemptPlay(true);
+            }
+          } else {
+            p.playing = false;
+            p.loading = false;
+            if (!audio.paused) audio.pause();
+          }
         }
-      }
-      if (jam.playing) {
-        if (audio.paused && !audio.ended && now - jamPlayAttemptAt > 2000) {
-          jamPlayAttemptAt = now;
-          attemptPlay(true);
-        }
       } else {
-        p.playing = false;
-        p.loading = false;
-        if (!audio.paused) audio.pause();
+        syncGuestToJam(clamped, !!jam.playing, duration);
       }
     }
   }
@@ -745,6 +752,67 @@ export function applyJamPlayback(jam) {
     if (state.np.tab === 'queue') renderNpTab();
   }
   window.dispatchEvent(new CustomEvent('musify:jam-change'));
+}
+
+// Keep a listener's audio close to the owner's reported time. Small gaps are
+// corrected by a tiny speed change so the song never jumps. A large gap is
+// fixed with one seek.
+function syncGuestToJam(expected, playing, duration) {
+  const now = Date.now();
+  const clamped = duration > 0 ? Math.min(expected, Math.max(0, duration - 0.05)) : expected;
+  if (audio.readyState < 1) {
+    audio.playbackRate = 1;
+    p.pendingSeek = clamped;
+    p.currentTime = clamped;
+    if (playing) {
+      if (audio.paused && !audio.ended && now - jamPlayAttemptAt > 2000) {
+        jamPlayAttemptAt = now;
+        attemptPlay(true);
+      }
+    } else {
+      p.playing = false;
+      p.loading = false;
+      if (!audio.paused) audio.pause();
+    }
+    return;
+  }
+  const current = Number(audio.currentTime) || 0;
+  const drift = clamped - current;
+  if (!playing) {
+    audio.playbackRate = 1;
+    if (Math.abs(drift) > 0.25) {
+      try { audio.currentTime = clamped; } catch { p.pendingSeek = clamped; }
+      p.currentTime = clamped;
+    }
+    p.playing = false;
+    p.loading = false;
+    if (!audio.paused) audio.pause();
+    return;
+  }
+  if (audio.paused && !audio.ended) {
+    audio.playbackRate = 1;
+    if (Math.abs(drift) > 0.35) {
+      try { audio.currentTime = clamped; } catch { p.pendingSeek = clamped; }
+    }
+    p.currentTime = clamped;
+    if (now - jamPlayAttemptAt > 2000) {
+      jamPlayAttemptAt = now;
+      attemptPlay(true);
+    }
+    return;
+  }
+  if (Math.abs(drift) > 1.5) {
+    if (now - jamLastHardSeekAt > 1500) {
+      jamLastHardSeekAt = now;
+      try { audio.currentTime = clamped; } catch { p.pendingSeek = clamped; }
+      p.currentTime = clamped;
+    }
+    audio.playbackRate = 1;
+  } else if (Math.abs(drift) > 0.08) {
+    audio.playbackRate = Math.max(0.96, Math.min(1.04, 1 + drift * 0.15));
+  } else {
+    audio.playbackRate = 1;
+  }
 }
 
 // ── Transport ───────────────────────────────────────────────────────────────
@@ -812,8 +880,28 @@ export function togglePlay() {
       }
       return;
     }
-    const position = p.loadedId === currentTrack()?.id ? (audio.currentTime || p.currentTime || 0) : expectedJamPosition();
-    jamOwnerAction(jam.playing ? 'pause' : 'play', { position });
+    const cur = currentTrack();
+    const position = p.loadedId === cur?.id ? (audio.currentTime || p.currentTime || 0) : expectedJamPosition();
+    jamLocalActionAt = Date.now();
+    if (jam.playing) {
+      if (p.loadedId === cur?.id && audio.readyState >= 1) {
+        try { audio.currentTime = position; } catch { /* ignore */ }
+      }
+      p.playing = false;
+      p.loading = false;
+      if (!audio.paused) audio.pause();
+      updatePlayerUI();
+      jamOwnerAction('pause', { position });
+    } else {
+      if (cur && p.loadedId !== cur.id) {
+        loadTrack(p.index, true, { startAt: position });
+      } else if (cur) {
+        p.loading = true;
+        updatePlayerUI();
+        attemptPlay();
+      }
+      jamOwnerAction('play', { position });
+    }
     return;
   }
   if (sharedDeviceMode() && !state.devices.isOutput) {
@@ -931,6 +1019,17 @@ export function seekTo(seconds) {
       toast('Only the jam owner can seek.', '', 'user', 1800);
       return;
     }
+    jamLocalActionAt = Date.now();
+    if (p.loadedId !== cur.id) {
+      loadTrack(p.index, true, { startAt: target });
+    } else if (audio.readyState >= 1) {
+      try { audio.currentTime = target; } catch { p.pendingSeek = target; }
+    } else {
+      p.pendingSeek = target;
+    }
+    p.currentTime = target;
+    updateProgressUI();
+    highlightLyrics();
     jamOwnerAction('seek', { position: target });
     return;
   }
@@ -1752,6 +1851,18 @@ window.setInterval(() => {
   if (state.ready && currentTrack()) persistStateNow();
 }, 5000);
 
+// In a jam, the owner's device reports its real audio time. The server stores
+// it for the other listeners and does not run its own playback clock.
+window.setInterval(() => {
+  if (!state.jam.active || state.jam.role !== 'owner' || !state.jam.state) return;
+  const cur = currentTrack();
+  if (!cur || p.loadedId !== cur.id) return;
+  const position = audio.readyState >= 1 ? (Number(audio.currentTime) || 0) : (p.currentTime || 0);
+  jamApiFetch(`/api/jams/${encodeURIComponent(state.jam.code)}/sync`, {
+    method: 'POST', body: { position, playing: !!(p.playing || p.loading) },
+  }).catch(() => {});
+}, 1000);
+
 // ── Remote control bridge and shared playback between devices ───────────────
 // Every browser reports its player state to the server. Devices signed in to
 // the same account share one song. A device plays sound only when it is chosen
@@ -2014,6 +2125,11 @@ function applySharedEnvelope(data, { skipPlayback = false, deferPush = false } =
       dev.sharedReady = true;
       if (!deferPush) pushRemoteState(true);
     }
+  } else if (data.controller && data.controller === dev.id) {
+    // This device sets the shared playback time. Do not seek it to its own echo.
+    dev.sharedPlaying = dev.sharedActive && data.is_playing === true;
+    updateDeviceIndicators();
+    return becameOutput;
   } else {
     syncOutputToShared(track, position, duration, playing, false);
   }

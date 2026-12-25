@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.2";
+pub const VERSION: &str = "1.0.3";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -77,7 +77,7 @@ struct SharedPlayerState {
     position: f64,
     duration: f64,
     is_playing: bool,
-    updated_at: Instant,
+    controller: String,
     queue: Option<Value>,
     index: Option<i64>,
     order: Option<Value>,
@@ -87,11 +87,10 @@ struct SharedPlayerState {
 }
 
 impl SharedPlayerState {
-    fn position_at(&self, now: Instant) -> f64 {
+    fn position_at(&self, _now: Instant) -> f64 {
+        // The device that plays sound controls the time. The server stores the
+        // last reported position and does not run its own clock.
         let mut pos = self.position;
-        if self.is_playing {
-            pos += now.duration_since(self.updated_at).as_secs_f64().max(0.0);
-        }
         if self.duration > 0.0 {
             pos = pos.min(self.duration);
         }
@@ -236,7 +235,7 @@ impl RemoteHub {
                 position: next.position,
                 duration: next.duration,
                 is_playing: next.is_playing,
-                updated_at: now,
+                controller: device_id.clone(),
                 track,
                 queue: report.queue,
                 index: report.index,
@@ -292,6 +291,7 @@ impl RemoteHub {
                 payload.set("position", n(player.position_at(now)));
                 payload.set("duration", n(player.duration));
                 payload.set("is_playing", b(player.is_playing));
+                payload.set("controller", s(player.controller.clone()));
                 payload.set("track", player.track.clone());
                 payload.set("source", player.source.clone().unwrap_or(Value::Null));
                 if include_queue {
@@ -359,10 +359,7 @@ impl RemoteHub {
             }
             if account.outputs.is_empty() {
                 if let Some(state) = account.state.as_mut() {
-                    let pos = state.position_at(now);
-                    state.position = pos;
                     state.is_playing = false;
-                    state.updated_at = now;
                 }
             }
         }
@@ -1405,6 +1402,13 @@ fn handle_jams(state: &AppState, req: &Request) -> Result<Response, AppError> {
                 let body = body.as_ref().unwrap();
                 let position = body.get("position").and_then(|value| value.as_f64_loose()).ok_or_else(|| AppError::bad_request("position is required"))?;
                 let jam = jams.seek(code, &token, position)?;
+                return Ok(Response::json(200, &obj(vec![("jam", jam)])));
+            }
+            ("sync", "POST") => {
+                let body = body.as_ref().unwrap();
+                let position = body.get("position").and_then(|value| value.as_f64_loose()).unwrap_or(0.0);
+                let playing = body.get("playing").and_then(|value| value.as_bool());
+                let jam = jams.sync_position(code, &token, position, playing)?;
                 return Ok(Response::json(200, &obj(vec![("jam", jam)])));
             }
             ("next", "POST") => {

@@ -532,6 +532,29 @@ impl JamManager {
         Ok(Self::view(jam, &member_id, now))
     }
 
+    /// The jam owner's device controls the playback time. It reports the
+    /// current audio time and play state; the server only stores them for the
+    /// other listeners. This does not change the revision, so the jam page
+    /// does not redraw on every report.
+    pub fn sync_position(&mut self, code: &str, token: &str, position: f64, playing: Option<bool>) -> Result<Value, AppError> {
+        let now = now_ms();
+        let (normalized, member_id) = self.auth(code, token, true)?;
+        let jam = self.jams.get_mut(&normalized).ok_or_else(|| AppError::not_found("Jam not found. Check the 6-character code."))?;
+        if jam.index < 0 || jam.current_track().is_none() {
+            return Err(AppError::bad_request("The queue is empty. Add a song first."));
+        }
+        if let Some(member) = jam.members.get_mut(&member_id) {
+            member.last_seen = now;
+        }
+        let track = jam.current_track().cloned();
+        jam.base_position = clamp_position(track.as_ref(), position);
+        if let Some(value) = playing {
+            jam.playing = value;
+        }
+        jam.updated_at_ms = now;
+        Ok(Self::view(jam, &member_id, now))
+    }
+
     fn require_track(jam: &Jam) -> Result<Value, AppError> {
         if jam.queue.is_empty() {
             return Err(AppError::bad_request("The queue is empty. Add a song first."));
