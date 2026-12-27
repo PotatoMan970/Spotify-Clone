@@ -26,11 +26,12 @@ export const state = {
   ready: false,
   offline: false,
   offlinePlayerDirty: false,
-  version: '1.0.5',
+  version: '1.0.6',
   account: null,
   accounts: [],
   library: null,
   likedIds: new Set(),
+  dislikedIds: new Set(),
   savedAlbumIds: new Set(),
   followedArtistIds: new Set(),
   home: null,
@@ -413,7 +414,7 @@ export function trackForId(id) {
   if (inQueue) return rememberTrack(inQueue);
   const library = state.library;
   if (library) {
-    const pools = [library.liked, library.recent, ...(library.playlists || []).map((p) => p.tracks || [])];
+    const pools = [library.liked, library.disliked, library.recent, ...(library.playlists || []).map((p) => p.tracks || [])];
     for (const pool of pools) {
       const found = (pool || []).find((track) => track && track.id === id);
       if (found) return rememberTrack(found);
@@ -437,12 +438,14 @@ export function currentTrack() {
 
 // ── Library indexes and shared button states ────────────────────────────────
 export function isLiked(id) { return !!id && state.likedIds.has(id); }
+export function isDisliked(id) { return !!id && state.dislikedIds.has(id); }
 export function isAlbumSaved(id) { return !!id && state.savedAlbumIds.has(id); }
 export function isArtistFollowed(id) { return !!id && state.followedArtistIds.has(id); }
 
 export function setLibrary(library, { notify = true } = {}) {
   state.library = library;
   state.likedIds = new Set((library.liked || []).map((track) => track.id));
+  state.dislikedIds = new Set((library.disliked || []).map((track) => track.id));
   state.savedAlbumIds = new Set((library.savedAlbums || []).map((album) => album.id));
   state.followedArtistIds = new Set((library.savedArtists || []).map((artist) => artist.id));
   renderSidebar();
@@ -477,6 +480,39 @@ export function refreshLikeUI() {
     const text = on ? 'Remove from Liked Songs' : 'Save to Liked Songs';
     overlayLike.setAttribute('aria-label', text);
     overlayLike.title = text;
+  }
+  refreshDislikeUI();
+}
+
+export function refreshDislikeUI() {
+  for (const button of $$('.dislike-btn[data-id]')) {
+    const on = isDisliked(button.dataset.id);
+    button.classList.toggle('is-disliked', on);
+    setUse(button, on ? 'thumb-down-fill' : 'thumb-down');
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const text = on ? 'Remove from Disliked Songs' : 'Dislike song';
+    button.setAttribute('aria-label', text);
+    button.title = text;
+  }
+  const track = currentTrack();
+  const on = !!track && isDisliked(track.id);
+  for (const barDislike of $$('.js-bar-dislike')) {
+    barDislike.hidden = !track;
+    barDislike.disabled = !track;
+    barDislike.classList.toggle('is-disliked', on);
+    setUse(barDislike, on ? 'thumb-down-fill' : 'thumb-down');
+    barDislike.setAttribute('aria-pressed', on ? 'true' : 'false');
+    barDislike.title = on ? 'Remove from Disliked Songs' : 'Dislike song';
+  }
+  const overlayDislike = $('.js-dislike-current');
+  if (overlayDislike) {
+    overlayDislike.classList.toggle('is-disliked', on);
+    setUse(overlayDislike, on ? 'thumb-down-fill' : 'thumb-down');
+    const label = overlayDislike.querySelector('span');
+    if (label) label.textContent = on ? 'Disliked' : 'Dislike';
+    const text = on ? 'Remove from Disliked Songs' : 'Dislike song';
+    overlayDislike.setAttribute('aria-label', text);
+    overlayDislike.title = text;
   }
 }
 
@@ -519,8 +555,12 @@ export function renderSidebar() {
   }
   els.sidebarPlaylists.innerHTML = playlists.map((playlist) => {
     const thumb = playlist.thumbnail || (playlist.tracks && playlist.tracks[0] && playlist.tracks[0].thumbnail) || '';
+    const special = playlist.id === 'disliked-songs';
+    const thumbHTML = special
+      ? `<span class="side-thumb art-wrap disliked">${icon('thumb-down-fill')}</span>`
+      : `<span class="side-thumb art-wrap">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" onerror="this.remove()">` : icon('note')}</span>`;
     return `<a class="side-link side-playlist" href="#/local/${encodeURIComponent(playlist.id)}" data-nav="local:${esc(playlist.id)}">
-      <span class="side-thumb art-wrap">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" onerror="this.remove()">` : icon('note')}</span>
+      ${thumbHTML}
       <span class="side-link-text"><strong>${esc(playlist.title || playlist.name)}</strong><small>Playlist · You</small></span>
     </a>`;
   }).join('');

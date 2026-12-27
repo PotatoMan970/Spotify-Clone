@@ -22,16 +22,56 @@ from .models import track_from_local
 SCHEMA_VERSION = 1
 MAX_RECENT = 50
 MAX_SEARCHES = 10
+DISLIKED_PLAYLIST_ID = "disliked-songs"
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _sync_disliked_playlist(state: dict[str, Any]) -> None:
+    disliked = state.get("disliked") or []
+    stamp = str(disliked[0].get("addedAt") or "") if disliked else ""
+    thumb = str(disliked[0].get("thumbnail") or "") if disliked else ""
+    playlist = next((p for p in state["playlists"] if p.get("id") == DISLIKED_PLAYLIST_ID), None)
+    if playlist is None:
+        stamp = stamp or now_iso()
+        playlist = {
+            "type": "playlist",
+            "id": DISLIKED_PLAYLIST_ID,
+            "title": "Disliked Songs",
+            "name": "Disliked Songs",
+            "description": "Songs you disliked. Musify skips them in queues and radio.",
+            "author": "You",
+            "thumbnail": "",
+            "thumbnailUrl": "",
+            "trackCount": 0,
+            "tracks": [],
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "local": True,
+            "special": "disliked",
+        }
+        state["playlists"].insert(0, playlist)
+    playlist["type"] = "playlist"
+    playlist["title"] = "Disliked Songs"
+    playlist["name"] = "Disliked Songs"
+    playlist["description"] = "Songs you disliked. Musify skips them in queues and radio."
+    playlist["author"] = "You"
+    playlist["local"] = True
+    playlist["special"] = "disliked"
+    playlist["tracks"] = copy.deepcopy(disliked)
+    playlist["trackCount"] = len(disliked)
+    playlist["thumbnail"] = playlist["thumbnailUrl"] = thumb
+    if stamp:
+        playlist["updatedAt"] = stamp
+
+
 def default_state() -> dict[str, Any]:
-    return {
+    state = {
         "version": SCHEMA_VERSION,
         "liked": [],
+        "disliked": [],
         "playlists": [],
         "savedAlbums": [],
         "savedArtists": [],
@@ -48,18 +88,21 @@ def default_state() -> dict[str, Any]:
             "volume": 0.8,
         },
     }
+    _sync_disliked_playlist(state)
+    return state
 
 
 def _upgrade(raw: Any) -> dict[str, Any]:
     state = default_state()
     if not isinstance(raw, dict):
         return state
-    for key in ("liked", "playlists", "savedAlbums", "savedArtists", "recent", "recentSearches"):
+    for key in ("liked", "disliked", "playlists", "savedAlbums", "savedArtists", "recent", "recentSearches"):
         value = raw.get(key)
         if isinstance(value, list):
             state[key] = value
     if isinstance(raw.get("player"), dict):
         state["player"].update(raw["player"])
+    _sync_disliked_playlist(state)
     state["version"] = SCHEMA_VERSION
     return state
 
@@ -111,8 +154,29 @@ class LibraryStore:
             else:
                 liked.pop(existing)
                 is_liked = False
+            if is_liked:
+                self._state["disliked"][:] = [t for t in self._state["disliked"] if t.get("id") != track["id"]]
+            _sync_disliked_playlist(self._state)
             self._write_locked()
             return copy.deepcopy(self._state), is_liked
+
+    def toggle_dislike(self, raw_track: Any) -> tuple[dict[str, Any], bool]:
+        track = track_from_local(raw_track)
+        with self._lock:
+            disliked = self._state["disliked"]
+            existing = next((i for i, t in enumerate(disliked) if t.get("id") == track["id"]), None)
+            if existing is None:
+                track["addedAt"] = now_iso()
+                disliked.insert(0, track)
+                is_disliked = True
+            else:
+                disliked.pop(existing)
+                is_disliked = False
+            if is_disliked:
+                self._state["liked"][:] = [t for t in self._state["liked"] if t.get("id") != track["id"]]
+            _sync_disliked_playlist(self._state)
+            self._write_locked()
+            return copy.deepcopy(self._state), is_disliked
 
     def is_liked(self, video_id: str) -> bool:
         with self._lock:
@@ -163,6 +227,8 @@ class LibraryStore:
         return clean[:120]
 
     def update_playlist(self, playlist_id: str, name: Any = None, description: Any = None) -> dict[str, Any]:
+        if playlist_id == DISLIKED_PLAYLIST_ID:
+            raise ValueError("Disliked Songs is managed by the dislike button")
         with self._lock:
             playlist = self._find_playlist(playlist_id)
             if name is not None:
@@ -176,6 +242,8 @@ class LibraryStore:
             return copy.deepcopy(playlist)
 
     def delete_playlist(self, playlist_id: str) -> None:
+        if playlist_id == DISLIKED_PLAYLIST_ID:
+            raise ValueError("Disliked Songs can not be deleted")
         with self._lock:
             playlist = self._find_playlist(playlist_id)
             self._state["playlists"].remove(playlist)
@@ -189,6 +257,8 @@ class LibraryStore:
         playlist["updatedAt"] = now_iso()
 
     def add_to_playlist(self, playlist_id: str, raw_track: Any, position: Any = None) -> dict[str, Any]:
+        if playlist_id == DISLIKED_PLAYLIST_ID:
+            raise ValueError("Use Dislike song to add songs to Disliked Songs")
         track = track_from_local(raw_track)
         with self._lock:
             playlist = self._find_playlist(playlist_id)
@@ -209,6 +279,29 @@ class LibraryStore:
     def remove_from_playlist(self, playlist_id: str, video_id: Any, index: Any = None) -> dict[str, Any]:
         target = str(video_id or "")
         with self._lock:
+            if playlist_id == DISLIKED_PLAYLIST_ID:
+                disliked = self._state["disliked"]
+                removed = False
+                if index is not None:
+                    try:
+                        at = int(index)
+                    except (TypeError, ValueError):
+                        at = -1
+                    if 0 <= at < len(disliked) and (not target or disliked[at].get("id") == target):
+                        disliked.pop(at)
+                        removed = True
+                if not removed:
+                    for i, track in enumerate(disliked):
+                        if track.get("id") == target:
+                            disliked.pop(i)
+                            removed = True
+                            break
+                if not removed:
+                    raise KeyError("track not in playlist")
+                _sync_disliked_playlist(self._state)
+                self._write_locked()
+                playlist = self._find_playlist(playlist_id)
+                return copy.deepcopy(playlist)
             playlist = self._find_playlist(playlist_id)
             tracks = playlist["tracks"]
             removed = False
@@ -233,6 +326,8 @@ class LibraryStore:
             return copy.deepcopy(playlist)
 
     def reorder_playlist(self, playlist_id: str, from_pos: Any, to_pos: Any) -> dict[str, Any]:
+        if playlist_id == DISLIKED_PLAYLIST_ID:
+            raise ValueError("Disliked Songs can not be reordered")
         with self._lock:
             playlist = self._find_playlist(playlist_id)
             tracks = playlist["tracks"]

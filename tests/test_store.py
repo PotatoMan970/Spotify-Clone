@@ -89,9 +89,42 @@ class StoreTests(unittest.TestCase):
             self.store.update_playlist(pid, name="   ")
 
         self.store.delete_playlist(pid)
-        self.assertEqual(self.store.snapshot()["playlists"], [])
+        remaining = self.store.snapshot()["playlists"]
+        self.assertEqual([p["id"] for p in remaining], ["disliked-songs"])
         with self.assertRaises(KeyError):
             self.store.delete_playlist(pid)
+
+    def test_toggle_dislike_and_managed_playlist(self) -> None:
+        state, disliked = self.store.toggle_dislike(make_track(1))
+        self.assertTrue(disliked)
+        self.assertEqual([t["id"] for t in state["disliked"]], ["vid1"])
+        special = next(p for p in state["playlists"] if p["id"] == "disliked-songs")
+        self.assertEqual((special["title"], special["trackCount"]), ("Disliked Songs", 1))
+        self.assertEqual([t["id"] for t in special["tracks"]], ["vid1"])
+        # Liking the same song removes the dislike and the playlist entry.
+        state, liked = self.store.toggle_like(make_track(1))
+        self.assertTrue(liked)
+        self.assertEqual(state["disliked"], [])
+        special = next(p for p in state["playlists"] if p["id"] == "disliked-songs")
+        self.assertEqual(special["trackCount"], 0)
+        # Disliking a liked song removes the like.
+        self.store.toggle_like(make_track(2))
+        state, disliked = self.store.toggle_dislike(make_track(2))
+        self.assertTrue(disliked)
+        self.assertEqual([t["id"] for t in state["liked"]], ["vid1"])
+        self.assertNotIn("vid2", [t["id"] for t in state["liked"]])
+        state, disliked = self.store.toggle_dislike(make_track(2))
+        self.assertFalse(disliked)
+        self.assertEqual(state["disliked"], [])
+        # The managed playlist can not be renamed, deleted, reordered or added to by hand.
+        with self.assertRaises(ValueError):
+            self.store.delete_playlist("disliked-songs")
+        with self.assertRaises(ValueError):
+            self.store.update_playlist("disliked-songs", name="Other")
+        with self.assertRaises(ValueError):
+            self.store.add_to_playlist("disliked-songs", make_track(3))
+        with self.assertRaises(ValueError):
+            self.store.reorder_playlist("disliked-songs", 0, 0)
 
     def test_playlist_reorder_and_thumbnail_refresh(self) -> None:
         pid = self.store.create_playlist("List")["id"]
@@ -206,7 +239,8 @@ class StoreTests(unittest.TestCase):
 
         everything = self.store.search_library("  ")
         self.assertEqual(len(everything["tracks"]), 2)
-        self.assertEqual(len(everything["playlists"]), 1)
+        self.assertEqual(len(everything["playlists"]), 2)
+        self.assertIn("disliked-songs", [p["id"] for p in everything["playlists"]])
 
 
 if __name__ == "__main__":

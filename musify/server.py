@@ -599,6 +599,10 @@ class MusifyHandler(BaseHTTPRequestHandler):
                 state, active = store.toggle_like(self._body().get("track"))
                 self._json(200, {"library": state, "liked": active})
                 return
+            if len(parts) == 2 and parts[1] == "dislike" and method == "POST":
+                state, active = store.toggle_dislike(self._body().get("track"))
+                self._json(200, {"library": state, "disliked": active})
+                return
             if len(parts) == 2 and parts[1] == "albums" and method == "POST":
                 state, active = store.toggle_album(self._body().get("album"))
                 self._json(200, {"library": state, "saved": active})

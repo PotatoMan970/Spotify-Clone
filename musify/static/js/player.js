@@ -2,7 +2,7 @@
 // lyrics, radio and the music-video switch. Mirrors musify/player.py.
 
 import {
-  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI,
+  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI, isDisliked,
   accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents, openModal, cleanTitle,
 } from './core.js';
 import {
@@ -243,10 +243,23 @@ function buildOrder() {
 
 function nextIndexFor(auto = false) {
   if (!p.queue.length || p.index < 0) return [null, false];
-  if (auto && p.repeat === 'one') return [p.index, true];
+  const curTrack = p.queue[p.index];
+  if (auto && p.repeat === 'one' && curTrack && !isDisliked(curTrack.id)) return [p.index, true];
   const pos = p.order.indexOf(p.index);
-  if (pos >= 0 && pos + 1 < p.order.length) return [p.order[pos + 1], false];
-  if (p.repeat === 'all' && p.order.length) return [p.order[0], false];
+  if (pos >= 0) {
+    for (let i = pos + 1; i < p.order.length; i += 1) {
+      const index = p.order[i];
+      const track = p.queue[index];
+      if (track && !isDisliked(track.id)) return [index, false];
+    }
+    if (p.repeat === 'all') {
+      for (let i = 0; i <= pos && i < p.order.length; i += 1) {
+        const index = p.order[i];
+        const track = p.queue[index];
+        if (track && !isDisliked(track.id)) return [index, false];
+      }
+    }
+  }
   return [null, false];
 }
 
@@ -363,6 +376,15 @@ function attemptPlay(silent = false) {
 
 function startAudio(index, startAt = 0, isRetry = false, autoplay = true, localIntent = true) {
   if (index < 0 || index >= p.queue.length) return;
+  const requested = p.queue[index];
+  if (requested && isDisliked(requested.id)) {
+    p.index = index;
+    const [target] = nextIndexFor(false);
+    if (target != null) { startAudio(target, 0, false, autoplay, localIntent); return; }
+    p.loadedId = null; p.playing = false; p.loading = false; p.currentTime = 0; p.duration = 0;
+    audio.pause(); updatePlayerUI(); updateCurrentRows(); persistStateSoon();
+    return;
+  }
   p.index = index;
   const track = rememberTrack(p.queue[index]);
   if (!p.order.includes(index)) p.order.push(index);
@@ -860,9 +882,23 @@ export function prevTrack() {
   const now = p.loadedId === cur.id && audio.readyState >= 1 ? audio.currentTime : (p.currentTime || 0);
   if (now > 3.5) { seekTo(0); return; }
   const pos = p.order.indexOf(p.index);
-  let target = p.index;
-  if (pos > 0) target = p.order[pos - 1];
-  else if (p.repeat === 'all' && p.order.length) target = p.order[p.order.length - 1];
+  let target = null;
+  if (pos > 0) {
+    for (let i = pos - 1; i >= 0; i -= 1) {
+      const index = p.order[i];
+      const track = p.queue[index];
+      if (track && !isDisliked(track.id)) { target = index; break; }
+    }
+  }
+  if (target === null && p.repeat === 'all' && p.order.length) {
+    for (let i = p.order.length - 1; i >= 0; i -= 1) {
+      if (i === pos) continue;
+      const index = p.order[i];
+      const track = p.queue[index];
+      if (track && !isDisliked(track.id)) { target = index; break; }
+    }
+  }
+  if (target === null) target = p.index;
   if (target !== p.index) loadTrack(target, true, { startAt: 0 });
   else if (p.loadedId !== cur.id) loadTrack(p.index, true, { startAt: 0 });
   else seekTo(0);
@@ -967,9 +1003,19 @@ export function toggleMute() {
 
 // ── Queue commands ──────────────────────────────────────────────────────────
 export async function playQueue(tracks, startIndex = 0, source = null, { shuffle = null, autoplay = true } = {}) {
-  const clean = (tracks || []).filter((track) => track && track.id).map(rememberTrack);
-  if (!clean.length) { toast('No playable songs here.'); return false; }
-  const start = Math.max(0, Math.min(clean.length - 1, Number(startIndex) || 0));
+  const raw = (tracks || []).filter((track) => track && track.id).map(rememberTrack);
+  const clean = raw.filter((track) => !isDisliked(track.id));
+  if (!clean.length) {
+    toast(raw.length ? 'All songs here are in Disliked Songs. Remove the dislike to play them.' : 'No playable songs here.');
+    return false;
+  }
+  const rawStart = Math.max(0, Math.min(raw.length - 1, Number(startIndex) || 0));
+  const selected = raw[rawStart];
+  let start = Math.min(rawStart, clean.length - 1);
+  if (selected) {
+    const at = clean.findIndex((track) => track.id === selected.id);
+    if (at >= 0) start = at;
+  }
   if (state.jam.active) {
     if (state.jam.role === 'owner') {
       try {
@@ -1033,6 +1079,10 @@ export async function playAtIndex(index) {
 
 export async function addToQueue(track, nextUp = false) {
   if (!track || !track.id) return;
+  if (isDisliked(track.id)) {
+    toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill');
+    return;
+  }
   rememberTrack(track);
   if (state.jam.active) {
     const body = { track };
@@ -1642,13 +1692,14 @@ export function renderNpTab() {
 export async function startRadio(seed = null) {
   const source = seed || currentTrack();
   if (!source) { toast('Play a song first to start a radio.', '', 'radio'); return; }
+  if (isDisliked(source.id)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
   if (state.np.radioLoading) return;
   state.np.radioLoading = true;
   if (state.np.open && state.np.tab === 'radio') renderNpTab();
   try {
     const data = await apiFetch(`/api/radio/${encodeURIComponent(source.id)}`);
-    const tracks = (data.tracks || []).filter((track) => track && track.id).map(rememberTrack);
-    if (!tracks.length) { toast('YouTube Music could not build a radio for this song.', '', 'radio'); return; }
+    const tracks = (data.tracks || []).filter((track) => track && track.id && !isDisliked(track.id)).map(rememberTrack);
+    if (!tracks.length) { toast('No playable songs found for this radio.', '', 'radio'); return; }
     const seedAt = tracks.findIndex((track) => track.id === source.id);
     if (seedAt > 0) tracks.unshift(...tracks.splice(seedAt, 1));
     const radio = { seedId: source.id, seedTitle: source.title || 'Song', title: 'Song radio', tracks };
@@ -1680,7 +1731,7 @@ function remainingQueueSongs() {
 async function fetchHistoryQueue() {
   const library = state.library || {};
   const recent = (Array.isArray(library.recent) ? library.recent : [])
-    .filter((track) => track && track.id)
+    .filter((track) => track && track.id && !isDisliked(track.id))
     .slice(0, HISTORY_WINDOW)
     .map(rememberTrack);
   const seedList = pickHistorySeeds(recent, historyUsedSeeds, 4);
@@ -1690,12 +1741,12 @@ async function fetchHistoryQueue() {
   const radioLists = state.offline ? [] : await Promise.all(seedList.map(async (seed) => {
     try {
       const data = await apiFetch(`/api/radio/${encodeURIComponent(seed.id)}`);
-      return (data.tracks || []).map(rememberTrack);
+      return (data.tracks || []).filter((track) => track && track.id && !isDisliked(track.id)).map(rememberTrack);
     } catch {
       return [];
     }
   }));
-  const exclude = new Set([...p.queue.map((track) => track.id), ...historyGeneratedIds]);
+  const exclude = new Set([...p.queue.map((track) => track.id), ...state.dislikedIds, ...historyGeneratedIds]);
   const tracks = buildHistoryQueue({ recent, radioLists, exclude, limit: 20 });
   for (const track of tracks) historyGeneratedIds.add(track.id);
   while (historyGeneratedIds.size > 150) {
@@ -1776,6 +1827,20 @@ function continueAtQueueEnd(auto = true) {
     return startHistoryQueue(historyNext);
   }
   return loadHistoryContinuation({ playNow: true });
+}
+
+// Use the dislike button on the song that is playing. Move to the next song
+// that is not disliked, or continue with history when the queue is done.
+export function skipDislikedCurrent() {
+  const cur = currentTrack();
+  if (!cur || !isDisliked(cur.id)) return;
+  if (state.jam.active) { if (state.jam.role === 'owner') jamOwnerAction('next'); return; }
+  if (sharedDeviceMode() && !state.devices.isOutput) return;
+  const [target] = nextIndexFor(true);
+  if (target != null) { loadTrack(target, true, { startAt: 0 }); return; }
+  if (continueAtQueueEnd(true)) return;
+  p.playing = false; p.loading = false; p.currentTime = p.duration || 0;
+  updatePlayerUI(); updateMediaSession(); persistStateNow();
 }
 
 export function playRadioAt(index = 0) {

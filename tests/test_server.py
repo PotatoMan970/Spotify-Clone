@@ -274,9 +274,10 @@ class ServerTests(unittest.TestCase):
         self.json("POST", "/api/library/recent", {"track": track(2)})
         status, _, data = self.json("GET", "/api/home")
         self.assertEqual(data["likedCount"], 1)
-        self.assertEqual(len(data["playlists"]), 1)
+        self.assertEqual(len(data["playlists"]), 2)
         summary = data["playlists"][0]
         self.assertEqual(summary["title"], "My Mix")
+        self.assertEqual(data["playlists"][1]["id"], "disliked-songs")
         self.assertEqual(summary["trackCount"], 1)
         self.assertNotIn("tracks", summary)
         self.assertEqual(summary["thumbnail"], track(1)["thumbnail"])
@@ -348,7 +349,8 @@ class ServerTests(unittest.TestCase):
         status, _, data = self.json("GET", "/api/library")
         self.assertEqual(status, 200)
         self.assertEqual(data["liked"], [])
-        self.assertEqual(data["playlists"], [])
+        self.assertEqual([p["id"] for p in data["playlists"]], ["disliked-songs"])
+        self.assertEqual(data["disliked"], [])
 
         status, _, data = self.json("POST", "/api/library/like", {"track": track(1)})
         self.assertEqual((status, data["liked"]), (200, True))
@@ -366,12 +368,46 @@ class ServerTests(unittest.TestCase):
         status, _, data = self.json("POST", "/api/library/albums", {"album": {"id": "x"}})
         self.assertEqual(status, 400)
 
+    def test_library_dislike_and_managed_playlist(self) -> None:
+        status, _, data = self.json("POST", "/api/library/dislike", {"track": track(1)})
+        self.assertEqual((status, data["disliked"]), (200, True))
+        self.assertEqual([t["id"] for t in data["library"]["disliked"]], [track(1)["id"]])
+        special = next(p for p in data["library"]["playlists"] if p["id"] == "disliked-songs")
+        self.assertEqual((special["title"], special["trackCount"]), ("Disliked Songs", 1))
+        self.assertEqual([t["id"] for t in special["tracks"]], [track(1)["id"]])
+
+        status, _, data = self.json("POST", "/api/library/like", {"track": track(1)})
+        self.assertEqual((status, data["liked"]), (200, True))
+        self.assertEqual(data["library"]["disliked"], [])
+        special = next(p for p in data["library"]["playlists"] if p["id"] == "disliked-songs")
+        self.assertEqual(special["trackCount"], 0)
+
+        self.json("POST", "/api/library/like", {"track": track(2)})
+        status, _, data = self.json("POST", "/api/library/dislike", {"track": track(2)})
+        self.assertEqual((status, data["disliked"]), (200, True))
+        self.assertEqual([t["id"] for t in data["library"]["liked"]], [track(1)["id"]])
+
+        status, _, data = self.json("POST", "/api/library/playlists/disliked-songs/remove", {"video_id": track(2)["id"]})
+        self.assertEqual((status, data["playlist"]["trackCount"]), (200, 0))
+        status, _, data = self.json("GET", "/api/library")
+        self.assertEqual(data["disliked"], [])
+
+        status, _, data = self.json("DELETE", "/api/library/playlists/disliked-songs")
+        self.assertEqual(status, 400)
+        status, _, data = self.json("PUT", "/api/library/playlists/disliked-songs", {"name": "Other"})
+        self.assertEqual(status, 400)
+        status, _, data = self.json("POST", "/api/library/playlists/disliked-songs/tracks", {"track": track(3)})
+        self.assertEqual(status, 400)
+        status, _, data = self.json("POST", "/api/library/playlists/disliked-songs/reorder", {"from": 0, "to": 0})
+        self.assertEqual(status, 400)
+
     def test_library_playlist_routes(self) -> None:
         status, _, data = self.json("POST", "/api/library/playlists", {"name": "Road trip", "description": "Car songs", "track": track(1)})
         self.assertEqual(status, 201)
         pid = data["playlist"]["id"]
         self.assertEqual(data["playlist"]["trackCount"], 1)
-        self.assertEqual(len(data["library"]["playlists"]), 1)
+        self.assertEqual(len(data["library"]["playlists"]), 2)
+        self.assertEqual(data["library"]["playlists"][0]["id"], pid)
 
         status, _, data = self.json("POST", f"/api/library/playlists/{pid}/tracks", {"track": track(2)})
         self.assertEqual((status, data["playlist"]["trackCount"]), (200, 2))
@@ -393,7 +429,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(data["tracks"], [])
 
         status, _, data = self.json("DELETE", f"/api/library/playlists/{pid}")
-        self.assertEqual((status, data["library"]["playlists"]), (200, []))
+        self.assertEqual((status, [p["id"] for p in data["library"]["playlists"]]), (200, ["disliked-songs"]))
         status, _, data = self.json("DELETE", f"/api/library/playlists/{pid}")
         self.assertEqual(status, 404)
         status, _, data = self.json("POST", "/api/library/playlists", {"name": "   "})

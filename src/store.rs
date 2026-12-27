@@ -13,6 +13,7 @@ use crate::models::{clean_display_name, track_from_local};
 const MAX_ACCOUNTS: usize = 20;
 const MAX_RECENT: usize = 50;
 const MAX_SEARCHES: usize = 10;
+const DISLIKED_PLAYLIST_ID: &str = "disliked-songs";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 const SESSION_RENEW_AFTER_SECONDS: i64 = 24 * 3600;
 const SESSION_TOUCH_AFTER_SECONDS: i64 = 60;
@@ -58,6 +59,7 @@ fn default_state() -> Value {
     obj(vec![
         ("version", n(1)),
         ("liked", arr(vec![])),
+        ("disliked", arr(vec![])),
         ("playlists", arr(vec![])),
         ("savedAlbums", arr(vec![])),
         ("savedArtists", arr(vec![])),
@@ -72,7 +74,7 @@ fn ensure_state(raw: Option<Value>) -> Value {
         Some(value @ Value::Obj(_)) => value,
         _ => default_state(),
     };
-    for key in ["liked", "playlists", "savedAlbums", "savedArtists", "recent", "recentSearches"] {
+    for key in ["liked", "disliked", "playlists", "savedAlbums", "savedArtists", "recent", "recentSearches"] {
         if !matches!(state.get(key), Some(Value::Arr(_))) {
             state.set(key, arr(vec![]));
         }
@@ -80,8 +82,55 @@ fn ensure_state(raw: Option<Value>) -> Value {
     if !matches!(state.get("player"), Some(Value::Obj(_))) {
         state.set("player", default_player());
     }
+    sync_disliked_playlist(&mut state);
     state.set("version", n(1));
     state
+}
+
+// Keep the "Disliked Songs" playlist in the user's playlist list in sync with
+// the disliked track list. The playlist can not be renamed or deleted by hand.
+fn sync_disliked_playlist(state: &mut Value) {
+    let disliked = state.get("disliked").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let stamp = disliked.first().and_then(|track| track.get("addedAt")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let thumb = disliked.first().and_then(|track| track.get("thumbnail")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let count = disliked.len() as f64;
+    let Some(playlists) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) else { return; };
+    if let Some(playlist) = playlists.iter_mut().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(DISLIKED_PLAYLIST_ID)) {
+        playlist.set("type", s("playlist"));
+        playlist.set("title", s("Disliked Songs"));
+        playlist.set("name", s("Disliked Songs"));
+        playlist.set("description", s("Songs you disliked. Musify skips them in queues and radio."));
+        playlist.set("author", s("You"));
+        playlist.set("local", b(true));
+        playlist.set("special", s("disliked"));
+        playlist.set("tracks", arr(disliked));
+        playlist.set("trackCount", n(count));
+        playlist.set("thumbnail", s(thumb.clone()));
+        playlist.set("thumbnailUrl", s(thumb));
+        if !stamp.is_empty() {
+            playlist.set("updatedAt", s(stamp));
+        }
+    } else {
+        let now = now_iso();
+        let created = if stamp.is_empty() { now.clone() } else { stamp.clone() };
+        let updated = if stamp.is_empty() { now } else { stamp };
+        playlists.insert(0, obj(vec![
+            ("type", s("playlist")),
+            ("id", s(DISLIKED_PLAYLIST_ID)),
+            ("title", s("Disliked Songs")),
+            ("name", s("Disliked Songs")),
+            ("description", s("Songs you disliked. Musify skips them in queues and radio.")),
+            ("author", s("You")),
+            ("thumbnail", s(thumb.clone())),
+            ("thumbnailUrl", s(thumb)),
+            ("trackCount", n(count)),
+            ("tracks", arr(disliked)),
+            ("createdAt", s(created)),
+            ("updatedAt", s(updated)),
+            ("local", b(true)),
+            ("special", s("disliked")),
+        ]));
+    }
 }
 
 fn clean_password(value: &str) -> Result<String, AppError> {
@@ -561,6 +610,37 @@ impl Backend {
                 active = true;
             }
         }
+        if active {
+            if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
+                disliked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+            }
+        }
+        sync_disliked_playlist(&mut state);
+        self.save_state(account_id, &state)?;
+        Ok((state, active))
+    }
+
+    pub fn toggle_dislike(&mut self, account_id: &str, raw_track: &Value) -> Result<(Value, bool), AppError> {
+        let track = track_from_local(raw_track)?;
+        let id = track.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut state = self.load_state(account_id);
+        let mut active = false;
+        if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
+            if let Some(index) = disliked.iter().position(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                disliked.remove(index);
+            } else {
+                let mut item = track;
+                item.set("addedAt", s(now_iso()));
+                disliked.insert(0, item);
+                active = true;
+            }
+        }
+        if active {
+            if let Some(liked) = state.get_mut("liked").and_then(|v| v.as_arr_mut()) {
+                liked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+            }
+        }
+        sync_disliked_playlist(&mut state);
         self.save_state(account_id, &state)?;
         Ok((state, active))
     }
@@ -737,6 +817,9 @@ impl Backend {
     }
 
     pub fn update_playlist(&mut self, account_id: &str, playlist_id: &str, name: Option<&str>, description: Option<&str>) -> Result<Value, AppError> {
+        if playlist_id == DISLIKED_PLAYLIST_ID {
+            return Err(AppError::bad_request("Disliked Songs is managed by the dislike button"));
+        }
         let mut state = self.load_state(account_id);
         let index = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(index)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;
@@ -757,6 +840,9 @@ impl Backend {
     }
 
     pub fn delete_playlist(&mut self, account_id: &str, playlist_id: &str) -> Result<(), AppError> {
+        if playlist_id == DISLIKED_PLAYLIST_ID {
+            return Err(AppError::bad_request("Disliked Songs can not be deleted"));
+        }
         let mut state = self.load_state(account_id);
         let index = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
@@ -766,6 +852,9 @@ impl Backend {
     }
 
     pub fn add_to_playlist(&mut self, account_id: &str, playlist_id: &str, raw_track: &Value, position: Option<i64>) -> Result<Value, AppError> {
+        if playlist_id == DISLIKED_PLAYLIST_ID {
+            return Err(AppError::bad_request("Use Dislike song to add songs to Disliked Songs"));
+        }
         let mut track = track_from_local(raw_track)?;
         track.set("addedAt", s(now_iso()));
         let mut state = self.load_state(account_id);
@@ -790,6 +879,33 @@ impl Backend {
 
     pub fn remove_from_playlist(&mut self, account_id: &str, playlist_id: &str, video_id: &str, index: Option<i64>) -> Result<Value, AppError> {
         let mut state = self.load_state(account_id);
+        if playlist_id == DISLIKED_PLAYLIST_ID {
+            let mut disliked = state.get("disliked").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+            let mut removed = false;
+            if let Some(at) = index {
+                if at >= 0 && (at as usize) < disliked.len() {
+                    let matches = video_id.is_empty() || disliked[at as usize].get("id").and_then(|v| v.as_str()) == Some(video_id);
+                    if matches {
+                        disliked.remove(at as usize);
+                        removed = true;
+                    }
+                }
+            }
+            if !removed {
+                if let Some(pos) = disliked.iter().position(|track| track.get("id").and_then(|v| v.as_str()) == Some(video_id)) {
+                    disliked.remove(pos);
+                    removed = true;
+                }
+            }
+            if !removed {
+                return Err(AppError::not_found("track not in playlist"));
+            }
+            state.set("disliked", arr(disliked));
+            sync_disliked_playlist(&mut state);
+            self.save_state(account_id, &state)?;
+            let playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(DISLIKED_PLAYLIST_ID))).cloned().unwrap_or(Value::Null);
+            return Ok(playlist);
+        }
         let playlist_pos = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(playlist_pos)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut tracks = playlist.get("tracks").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
@@ -822,6 +938,9 @@ impl Backend {
     }
 
     pub fn reorder_playlist(&mut self, account_id: &str, playlist_id: &str, from_pos: i64, to_pos: i64) -> Result<Value, AppError> {
+        if playlist_id == DISLIKED_PLAYLIST_ID {
+            return Err(AppError::bad_request("Disliked Songs can not be reordered"));
+        }
         let mut state = self.load_state(account_id);
         let playlist_pos = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(playlist_pos)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;

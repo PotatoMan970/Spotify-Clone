@@ -4,13 +4,13 @@
 import {
   $, $$, els, state, icon, setUse, esc, fmtTime, fmtTotal, fmtDate, plural, heroColor, setHero,
   typeLabel, subtitleFor, hrefFor, apiFetch, toast, entityCache, detailCache, rememberTrack,
-  rememberItem, ensureEntity, registerContext, trackForId, findLocalPlaylist, isLiked,
+  rememberItem, ensureEntity, registerContext, trackForId, findLocalPlaylist, isLiked, isDisliked,
   isAlbumSaved, isArtistFollowed, setLibrary, refreshLikeUI, refreshSaveUI, artContents,
   skeletonCardsHTML, skeletonRowsHTML, detailSkeletonHTML, emptyStateHTML, noticeHTML,
   openMenu, openModal, closeModal, openConfirm, navigate, saveRecentSearch, contexts,
   sortPlaylists, sortSelectHTML,
 } from './core.js';
-import { playQueue, addToQueue, startRadio, updateCurrentRows } from './player.js';
+import { playQueue, addToQueue, startRadio, updateCurrentRows, skipDislikedCurrent } from './player.js';
 import {
   isPermanentlyDownloaded, downloadStatusFor, downloadTrack, removeDownload, retryDownload,
   cancelDownload, downloadCollection, cancelDownloads, downloadedTracks, failedDownloads,
@@ -194,6 +194,7 @@ function albumLink(track) {
 function trackRowHTML(track, ctxKey, index, { showAlbum, showDate }) {
   rememberTrack(track);
   const liked = isLiked(track.id);
+  const disliked = isDisliked(track.id);
   const explicit = track.isExplicit ? '<span class="explicit" title="Explicit">E</span>' : '';
   const title = esc(track.title || 'Untitled');
   const offlineMark = isPermanentlyDownloaded(track.id) ? `<span class="offline-mark" title="Downloaded" aria-label="Downloaded">${icon('down')}</span>` : '';
@@ -202,7 +203,7 @@ function trackRowHTML(track, ctxKey, index, { showAlbum, showDate }) {
     <td><div class="track-cell"><span class="track-art art-wrap">${artContents(track)}</span><div class="track-text"><span class="track-name">${title}${explicit}${offlineMark}</span><span class="track-artist">${artistLinks(track)}</span></div></div></td>
     ${showAlbum ? `<td class="col-album">${albumLink(track)}</td>` : ''}
     ${showDate ? `<td class="col-date">${track.addedAt ? esc(fmtDate(track.addedAt)) : ''}</td>` : ''}
-    <td class="col-like"><button class="icon-btn like-btn${liked ? ' is-liked' : ''}" type="button" data-action="toggle-like" data-id="${esc(track.id)}" aria-label="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}" aria-pressed="${liked}" title="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}">${icon(liked ? 'heart-fill' : 'heart')}</button></td>
+    <td class="col-like"><button class="icon-btn like-btn${liked ? ' is-liked' : ''}" type="button" data-action="toggle-like" data-id="${esc(track.id)}" aria-label="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}" aria-pressed="${liked}" title="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}">${icon(liked ? 'heart-fill' : 'heart')}</button><button class="icon-btn dislike-btn${disliked ? ' is-disliked' : ''}" type="button" data-action="toggle-dislike" data-id="${esc(track.id)}" aria-label="${disliked ? 'Remove from Disliked Songs' : 'Dislike song'}" aria-pressed="${disliked}" title="${disliked ? 'Remove from Disliked Songs' : 'Dislike song'}">${icon(disliked ? 'thumb-down-fill' : 'thumb-down')}</button></td>
     <td class="col-duration"><span class="dur">${track.duration > 0 ? fmtTime(track.duration) : ''}</span><button class="icon-btn row-more" type="button" data-action="track-menu" data-id="${esc(track.id)}" aria-label="More options for ${title}" title="More options">${icon('more')}</button></td>
   </tr>`;
 }
@@ -580,8 +581,10 @@ function detailPageHTML(data, variant) {
     const saved = isAlbumSaved(data.id);
     actions += `<button class="round-outline js-save-album${saved ? ' active' : ''}" type="button" data-action="toggle-save-album" data-id="${esc(data.id)}" aria-label="Save album" title="${saved ? 'Remove saved album' : 'Save album'}" aria-pressed="${saved}">${icon(saved ? 'check' : 'plus')}</button>`;
   } else if (variant === 'local') {
-    actions += `<button class="icon-btn icon-action" type="button" data-action="edit-playlist" data-id="${esc(data.id)}" title="Edit playlist" aria-label="Edit playlist">${icon('edit')}</button>
-      <button class="icon-btn icon-action" type="button" data-action="delete-playlist" data-id="${esc(data.id)}" title="Delete playlist" aria-label="Delete playlist">${icon('trash')}</button>`;
+    if (data.id !== 'disliked-songs') {
+      actions += `<button class="icon-btn icon-action" type="button" data-action="edit-playlist" data-id="${esc(data.id)}" title="Edit playlist" aria-label="Edit playlist">${icon('edit')}</button>
+        <button class="icon-btn icon-action" type="button" data-action="delete-playlist" data-id="${esc(data.id)}" title="Delete playlist" aria-label="Delete playlist">${icon('trash')}</button>`;
+    }
   } else if (variant === 'playlist') {
     actions += `<button class="icon-btn icon-action" type="button" data-action="copy-playlist-link" data-id="${esc(data.id)}" title="Copy YouTube Music link" aria-label="Copy YouTube Music link">${icon('link')}</button>`;
   }
@@ -595,7 +598,9 @@ function detailPageHTML(data, variant) {
     : '';
   const tracksHTML = tracks.length
     ? trackRowsHTML(tracks, source, { ctxKey, showDate, header: true })
-    : emptyTracksHTML(variant);
+    : (variant === 'local' && data.id === 'disliked-songs'
+      ? emptyStateHTML({ iconName: 'thumb-down', title: 'No disliked songs', text: 'Tap the thumbs down on a song you do not want to hear again.', actions: '<button class="pill-btn primary" type="button" data-action="goto-search">Find music</button>' })
+      : emptyTracksHTML(variant));
   return `<div class="page detail-page" data-variant="${variant}">
     <header class="detail-head">
       ${detailCoverHTML(data, variant)}
@@ -862,7 +867,10 @@ function libraryRowHTML(type, item, { pinned = false } = {}) {
   } else if (type === 'playlist') {
     href = `#/local/${encodeURIComponent(item.id)}`;
     rememberItem({ ...item, type: 'playlist', local: true });
-    cover = `<span class="list-cover art-wrap">${artContents(item, 'music-list')}</span>`;
+    const special = item.id === 'disliked-songs';
+    cover = special
+      ? `<span class="list-cover disliked">${icon('thumb-down-fill')}</span>`
+      : `<span class="list-cover art-wrap">${artContents(item, 'music-list')}</span>`;
     const count = item.trackCount ?? (item.tracks || []).length;
     sub = `Playlist · You${count ? ` · ${plural(count, 'song')}` : ''}`;
   } else if (type === 'album') {
@@ -877,7 +885,7 @@ function libraryRowHTML(type, item, { pinned = false } = {}) {
     sub = 'Artist';
   }
   let menu = '';
-  if (type === 'playlist') {
+  if (type === 'playlist' && item.id !== 'disliked-songs') {
     menu = `<button class="icon-btn" type="button" data-action="playlist-menu" data-id="${esc(item.id)}" aria-label="More options for ${esc(title)}" title="More options">${icon('more')}</button>`;
   } else if (type === 'album' || type === 'artist') {
     menu = `<button class="icon-btn" type="button" data-action="saved-item-menu" data-kind="${type}" data-id="${esc(item.id)}" aria-label="More options for ${esc(title)}" title="More options">${icon('more')}</button>`;
@@ -1000,6 +1008,7 @@ export function refreshLibraryIfOpen() {
 
 // ── Catalogue actions ───────────────────────────────────────────────────────
 export async function handleRowPlay(ctxKey, index, trackId) {
+  if (isDisliked(trackId)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
   const context = ctxKey ? contexts.get(ctxKey) : null;
   if (!context) {
     const track = trackForId(trackId);
@@ -1030,6 +1039,31 @@ export async function toggleLikeCurrent() {
   const player = state.player;
   const track = player.index >= 0 ? player.queue[player.index] : null;
   if (track) await toggleLikeById(track.id);
+}
+
+export async function toggleDislikeById(id) {
+  const track = trackForId(id) || ensureEntity('track', id);
+  if (!track) { toast('This song is not available right now.', 'error'); return; }
+  try {
+    const data = await apiFetch('/api/library/dislike', { method: 'POST', body: { track } });
+    setLibrary(data.library);
+    if (data.disliked) {
+      toast('Added to Disliked Songs. Musify will skip it.', '', 'thumb-down-fill', 1900);
+      const player = state.player;
+      const current = player.index >= 0 ? player.queue[player.index] : null;
+      if (current && current.id === id) skipDislikedCurrent();
+    } else {
+      toast('Removed from Disliked Songs', '', 'thumb-down', 1700);
+    }
+  } catch (error) {
+    toast(error.message || 'Could not update Disliked Songs.', 'error');
+  }
+}
+
+export async function toggleDislikeCurrent() {
+  const player = state.player;
+  const track = player.index >= 0 ? player.queue[player.index] : null;
+  if (track) await toggleDislikeById(track.id);
 }
 
 export async function toggleSaveAlbumById(id, override = null) {
@@ -1066,6 +1100,7 @@ export async function playCard(type, id, button = null) {
   if (type === 'track') {
     const track = trackForId(id) || ensureEntity('track', id);
     if (!track) { toast('This song is not available right now.', 'error'); return; }
+    if (isDisliked(track.id)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
     playQueue([track], 0, { type: 'track', id: track.id, title: track.title });
     return;
   }
@@ -1121,23 +1156,26 @@ export function openTrackMenu(track, anchor) {
   const artist = (track.artists || []).find((item) => item && item.id);
   const album = track.album && track.album.id ? track.album : null;
   const liked = isLiked(track.id);
+  const disliked = isDisliked(track.id);
   const inJam = !!(state.jam && state.jam.active);
   const jamOwner = inJam && state.jam.role === 'owner';
   const items = [];
-  if (inJam) {
-    if (jamOwner) {
-      items.push({ label: 'Play now for everyone', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+  if (!disliked) {
+    if (inJam) {
+      if (jamOwner) {
+        items.push({ label: 'Play now for everyone', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+      }
+      items.push({ label: 'Add to jam queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+      items.push({ label: 'Play next in jam', icon: 'queue', onClick: () => addToQueue(track, true) });
+    } else {
+      items.push({ label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+      items.push({ label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) });
+      items.push({ label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) });
     }
-    items.push({ label: 'Add to jam queue', icon: 'queue', onClick: () => addToQueue(track, false) });
-    items.push({ label: 'Play next in jam', icon: 'queue', onClick: () => addToQueue(track, true) });
-  } else {
-    items.push({ label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
-    items.push({ label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) });
-    items.push({ label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+    items.push(
+      { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
+    );
   }
-  items.push(
-    { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
-  );
   const status = downloadStatusFor(track.id);
   if (isPermanentlyDownloaded(track.id)) {
     items.push({ label: 'Available offline · Remove download', icon: 'trash', onClick: () => confirmRemoveDownload(track) });
@@ -1151,8 +1189,9 @@ export function openTrackMenu(track, anchor) {
   items.push({ sep: true });
   if (album) items.push({ label: 'Go to album', icon: 'disc', onClick: () => navigate(`/album/${encodeURIComponent(album.id)}`) });
   if (artist) items.push({ label: 'Go to artist', icon: 'user', onClick: () => navigate(`/artist/${encodeURIComponent(artist.id)}`) });
-  items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });
+  if (!disliked) items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });
   items.push({ sep: true });
+  items.push({ label: disliked ? 'Remove from Disliked Songs' : 'Dislike song', icon: disliked ? 'thumb-down-fill' : 'thumb-down', onClick: () => toggleDislikeById(track.id) });
   items.push({ label: liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', icon: liked ? 'heart-fill' : 'heart', onClick: () => toggleLikeById(track.id) });
   items.push({ label: 'Copy YouTube Music link', icon: 'link', onClick: () => copyTrackLink(track) });
   openMenu(anchor, items);
@@ -1386,7 +1425,7 @@ onOfflineChange(({ kind }) => {
 // ── Playlist dialogs ────────────────────────────────────────────────────────
 export function openAddToPlaylist(track) {
   if (!track) return;
-  const playlists = (state.library && state.library.playlists) || [];
+  const playlists = ((state.library && state.library.playlists) || []).filter((playlist) => playlist.id !== 'disliked-songs');
   const list = playlists.length
     ? `<div class="playlist-pick-list">${playlists.map((playlist) => `<button class="playlist-pick" type="button" data-action="pick-playlist" data-id="${esc(playlist.id)}">
         <span class="list-cover art-wrap">${artContents({ thumbnail: playlist.thumbnail || (playlist.tracks && playlist.tracks[0] && playlist.tracks[0].thumbnail) || '' }, 'music-list')}</span>
@@ -1471,6 +1510,12 @@ export async function savePlaylistForm(form) {
 
 export function openPlaylistMenu(playlist, anchor) {
   if (!playlist) return;
+  if (playlist.id === 'disliked-songs') {
+    openMenu(anchor, [
+      { label: 'Open playlist', icon: 'music-list', onClick: () => navigate('/local/disliked-songs') },
+    ]);
+    return;
+  }
   openMenu(anchor, [
     { label: 'Open playlist', icon: 'music-list', onClick: () => navigate(`/local/${encodeURIComponent(playlist.id)}`) },
     { label: 'Rename playlist', icon: 'edit', onClick: () => openPlaylistEditor({ mode: 'edit', playlist }) },

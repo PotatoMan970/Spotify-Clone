@@ -298,7 +298,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .track-panel { padding: 4px 6px 8px; }
 .track-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .track-table col.col-num-w { width: 42px; }
-.track-table col.col-like-w { width: 42px; }
+.track-table col.col-like-w { width: 70px; }
 .track-table col.col-dur-w { width: 88px; }
 .track-table col.col-album-w { width: 24%; }
 .track-table col.col-date-w { width: 100px; }
@@ -337,9 +337,11 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .track-row .col-like, .track-row .col-duration { text-align: right; padding-left: 4px; padding-right: 4px; }
 .col-like .icon-btn, .col-duration .icon-btn { width: 30px; height: 30px; }
 .col-like .icon-btn .ic, .col-duration .icon-btn .ic { width: 18px; height: 18px; }
-.like-btn .ic { transition: transform .15s; }
+.like-btn .ic, .dislike-btn .ic { transition: transform .15s; }
 .like-btn.is-liked { color: var(--accent); }
 .like-btn.is-liked:hover { color: var(--accent-bright); }
+.dislike-btn.is-disliked { color: #ff627c; }
+.dislike-btn.is-disliked:hover { color: #ff8ba0; }
 .like-btn.pop .ic { animation: heartPop .3s ease; }
 @keyframes heartPop { 50% { transform: scale(1.35); } }
 .row-more { opacity: 0; }
@@ -413,6 +415,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .list-cover.is-artist, .list-cover.is-artist img { border-radius: 50%; }
 .list-cover img { width: 100%; height: 100%; object-fit: cover; }
 .list-cover.liked { background: linear-gradient(135deg, #4b35c7, #c5d8ff); color: #fff; }
+.list-cover.disliked, .side-thumb.disliked { background: linear-gradient(135deg, #5a2433, #ff627c); color: #fff; }
 .list-link { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; }
 .list-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .list-title { font-size: 15px; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
@@ -442,7 +445,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .player-title { border: 0; background: none; padding: 0; text-align: left; font-size: 14px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .player-title:hover { text-decoration: underline; color: #fff; }
 .player-artist { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.player-left .like-btn { width: 32px; height: 32px; }
+.player-left .like-btn, .player-left .dislike-btn { width: 32px; height: 32px; }
 .player-center { display: flex; flex-direction: column; align-items: center; gap: 7px; min-width: 0; }
 .player-controls { display: flex; align-items: center; justify-content: center; gap: 14px; }
 .player-controls .icon-btn { width: 34px; height: 34px; }
@@ -561,6 +564,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .np-controls { display: flex; align-items: center; gap: 22px; }
 .np-controls .icon-btn { width: 42px; height: 42px; color: rgba(255,255,255,.85); }
 .np-controls .icon-btn.like-btn.is-liked { color: var(--accent); }
+.np-controls .icon-btn.dislike-btn.is-disliked { color: #ff627c; }
 .np-controls .icon-btn .ic { width: 22px; height: 22px; }
 .np-extra { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
 .np-extra .pill-btn { background: rgba(0,0,0,.28); border-color: rgba(255,255,255,.18); min-height: 32px; padding: 6px 13px; font-size: 12px; }
@@ -687,18 +691,18 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
   .track-table col.col-album-w, .track-table col.col-date-w { width: 0; }
   .track-table .col-album, .track-table .col-date, .track-table thead th.col-album-h, .track-table thead th.col-date-h { display: none; }
   .track-table col.col-num-w { width: 28px; }
-  .track-table col.col-like-w { width: 34px; }
+  .track-table col.col-like-w { width: 56px; }
   .track-table col.col-dur-w { width: 34px; }
   .track-table col.col-dur-w { width: 34px; }
   .track-row td { padding: 6px 6px; }
   .track-row .col-index { padding-left: 0; padding-right: 4px; font-size: 12px; }
   .track-row .col-duration .dur { display: none; }
   .track-row .col-duration .icon-btn { margin: 0; }
-  .col-duration .icon-btn, .col-like .icon-btn { width: 28px; height: 28px; }
+  .col-duration .icon-btn, .col-like .icon-btn { width: 26px; height: 26px; }
   .track-art { width: 40px; height: 40px; }
   .track-name { font-size: 14px; }
   .track-artist { font-size: 12px; }
-  .row-more, .col-like .like-btn { opacity: 1; }
+  .row-more, .col-like .like-btn, .col-like .dislike-btn { opacity: 1; }
   .track-row:hover .row-num { display: inline; }
   .track-row:hover .row-play-icon { display: none; }
   .track-row.is-current .row-num { display: none; }

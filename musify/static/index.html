@@ -30,6 +30,8 @@
     <symbol id="i-repeat-one" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M11 10h1.5v4" stroke-width="2.2"/></symbol>
     <symbol id="i-heart" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z"/></symbol>
     <symbol id="i-heart-fill" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-thumb-down" viewBox="0 0 24 24"><path d="M7 10v11H3V10zM7 10l4.6-6.2a1.8 1.8 0 0 1 3.2 1.2L14 10h4.4a2 2 0 0 1 2 2.4l-1.2 6A2 2 0 0 1 17.2 20H7"/></symbol>
+    <symbol id="i-thumb-down-fill" viewBox="0 0 24 24"><path d="M7 10v11H3V10zM7 10l4.6-6.2a1.8 1.8 0 0 1 3.2 1.2L14 10h4.4a2 2 0 0 1 2 2.4l-1.2 6A2 2 0 0 1 17.2 20H7" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
@@ -125,6 +127,7 @@
           <div class="player-artist" id="bar-artist">Pick a song to start</div>
         </div>
         <button class="icon-btn like-btn js-bar-like mobile-only" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
+        <button class="icon-btn dislike-btn js-bar-dislike mobile-only" data-action="toggle-dislike-current" aria-label="Dislike song" title="Dislike song"><svg class="ic"><use href="#i-thumb-down"/></svg></button>
         <button class="icon-btn mobile-only js-play" data-action="toggle-play" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
         <button class="icon-btn mobile-only" data-action="next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
         <button class="icon-btn mobile-only js-devices" data-action="open-devices" aria-label="Choose playback devices" title="Devices"><svg class="ic"><use href="#i-disc"/></svg></button>
@@ -137,6 +140,7 @@
           <button class="icon-btn" data-action="next" title="Next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
           <button class="icon-btn js-repeat" data-action="toggle-repeat" title="Repeat" aria-label="Repeat"><svg class="ic"><use href="#i-repeat"/></svg></button>
           <button class="icon-btn like-btn js-bar-like" id="bar-like" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
+          <button class="icon-btn dislike-btn js-bar-dislike" id="bar-dislike" data-action="toggle-dislike-current" aria-label="Dislike song" title="Dislike song"><svg class="ic"><use href="#i-thumb-down"/></svg></button>
         </div>
         <div class="progress-row">
           <span class="time js-cur">0:00</span>
@@ -206,6 +210,7 @@
           <button class="icon-btn" data-action="next" aria-label="Next"><svg class="ic"><use href="#i-next"/></svg></button>
           <button class="icon-btn js-repeat" data-action="toggle-repeat" aria-label="Repeat"><svg class="ic"><use href="#i-repeat"/></svg></button>
           <button class="icon-btn like-btn js-like-current" data-action="toggle-like-current" aria-label="Save to Liked Songs" title="Save to Liked Songs"><svg class="ic"><use href="#i-heart"/></svg></button>
+          <button class="icon-btn dislike-btn js-dislike-current" data-action="toggle-dislike-current" aria-label="Dislike song" title="Dislike song"><svg class="ic"><use href="#i-thumb-down"/></svg></button>
         </div>
         <div class="np-extra">
           <button class="pill-btn js-devices" data-action="open-devices"><svg class="ic"><use href="#i-disc"/></svg><span>Devices</span></button>

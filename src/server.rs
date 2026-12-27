@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.5";
+pub const VERSION: &str = "1.0.6";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -1482,6 +1482,11 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
                 let (library, liked) = backend.toggle_like(&account_id, track)?;
                 return Ok(Response::json(200, &obj(vec![("library", library), ("liked", b(liked))])));
+            }
+            "dislike" => {
+                let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
+                let (library, disliked) = backend.toggle_dislike(&account_id, track)?;
+                return Ok(Response::json(200, &obj(vec![("library", library), ("disliked", b(disliked))])));
             }
             "albums" => {
                 let album = body.get("album").ok_or_else(|| AppError::bad_request("album must be an object"))?;

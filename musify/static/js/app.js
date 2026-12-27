@@ -24,7 +24,7 @@ import {
   renderHome, renderSearch, renderSearchIdle, runSearch, submitSearch, pickSuggestion, updateSearchUrl,
   fetchSuggestions, renderAlbum, renderRemotePlaylist, renderLocalPlaylist, renderLiked,
   renderArtist, renderBrowse, renderLibrary, renderLibraryResults, handleRowPlay, toggleLikeById,
-  toggleLikeCurrent, toggleSaveAlbumById, toggleFollowArtistById, playCard, openTrackMenu, openAddToPlaylist,
+  toggleLikeCurrent, toggleDislikeById, toggleDislikeCurrent, toggleSaveAlbumById, toggleFollowArtistById, playCard, openTrackMenu, openAddToPlaylist,
   addTrackToPlaylist, openPlaylistEditor, savePlaylistForm, openPlaylistMenu, confirmDeletePlaylist,
   openSavedItemMenu, applyDetailFind, renderDownloads, startCollectionDownload, cancelCollectionDownload,
   queueTrackDownload, confirmRemoveDownload,
@@ -407,7 +407,7 @@ async function startOffline(snapshot) {
   hideAuthGate();
   await initOffline(account.id);
   setOfflineUI(true);
-  setLibrary(snapshot.library || { liked: [], playlists: [], savedAlbums: [], savedArtists: [], recent: [], recentSearches: [] }, { notify: false });
+  setLibrary(snapshot.library || { liked: [], disliked: [], playlists: [], savedAlbums: [], savedArtists: [], recent: [], recentSearches: [] }, { notify: false });
   restorePlayer(snapshot.player || null);
   state.home = snapshot.home || null;
   state.ready = true;
@@ -826,6 +826,8 @@ async function handleAction(el) {
     }
     case 'toggle-like': await toggleLikeById(id); break;
     case 'toggle-like-current': await toggleLikeCurrent(); break;
+    case 'toggle-dislike': await toggleDislikeById(id); break;
+    case 'toggle-dislike-current': await toggleDislikeCurrent(); break;
     case 'add-current-to-playlist': {
       const track = currentTrack();
       if (track) openAddToPlaylist(track);
