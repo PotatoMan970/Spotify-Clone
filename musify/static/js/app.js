@@ -13,8 +13,12 @@ import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
   setVolume, toggleMute, removeQueueIndex, clearQueue, moveQueue, openNp, closeNp, setNpTab,
   openVideo, closeVideo, startRadio, playRadioAt, playQueue, playAtIndex, updateCurrentRows,
-  changeLyricOffset, toggleLyricsFollow, seekToLyric, cacheTrackById,
+  changeLyricOffset, toggleLyricsFollow, seekToLyric, cacheTrackById, capturePlayerSnapshot,
 } from './player.js';
+import {
+  initOffline, saveOfflineSnapshot, loadOfflineSnapshot, ensurePersistentStorage, resetOffline,
+  downloadedTracks, retryDownload, cancelDownload, clearDownloads,
+} from './offline.js';
 import { renderJamPage, hostJam, joinJam, leaveJam, endJam, kickJamMember, restoreSavedJam } from './jam.js';
 import {
   renderHome, renderSearch, renderSearchIdle, runSearch, submitSearch, pickSuggestion, updateSearchUrl,
@@ -22,7 +26,8 @@ import {
   renderArtist, renderBrowse, renderLibrary, renderLibraryResults, handleRowPlay, toggleLikeById,
   toggleLikeCurrent, toggleSaveAlbumById, toggleFollowArtistById, playCard, openTrackMenu, openAddToPlaylist,
   addTrackToPlaylist, openPlaylistEditor, savePlaylistForm, openPlaylistMenu, confirmDeletePlaylist,
-  openSavedItemMenu, applyDetailFind,
+  openSavedItemMenu, applyDetailFind, renderDownloads, startCollectionDownload, cancelCollectionDownload,
+  queueTrackDownload, confirmRemoveDownload,
 } from './pages.js';
 
 // ── Navigation chrome ───────────────────────────────────────────────────────
@@ -31,8 +36,9 @@ function updateNav(route) {
   if (route.name === 'home') top = 'home';
   else if (route.name === 'search' || route.name === 'browse') top = 'search';
   else if (route.name === 'jam') top = 'jam';
+  else if (route.name === 'downloads') top = 'downloads';
   $$('.side-nav .side-link').forEach((el) => el.classList.toggle('active', el.dataset.nav === top));
-  const mobile = route.name === 'home' ? 'home' : (route.name === 'search' || route.name === 'browse') ? 'search' : route.name === 'jam' ? 'jam' : 'library';
+  const mobile = route.name === 'home' ? 'home' : (route.name === 'search' || route.name === 'browse') ? 'search' : route.name === 'jam' ? 'jam' : route.name === 'downloads' ? 'downloads' : 'library';
   $$('.mobile-nav a').forEach((el) => el.classList.toggle('active', el.dataset.nav === mobile));
   $$('.liked-link').forEach((el) => el.classList.toggle('active', route.name === 'liked'));
   $$('.side-playlist').forEach((el) => el.classList.toggle('active', route.name === 'local' && el.dataset.nav === `local:${route.id}`));
@@ -69,6 +75,7 @@ async function renderRoute() {
     case 'library': renderLibrary(token, { reset: true }); break;
     case 'liked': renderLiked(token); break;
     case 'jam': renderJamPage(token, { force: true }); break;
+    case 'downloads': await renderDownloads(token); break;
     case 'local': await renderLocalPlaylist(token, route.id); break;
     case 'playlist': await renderRemotePlaylist(token, route.id); break;
     case 'album': await renderAlbum(token, route.id); break;
@@ -348,21 +355,123 @@ function clearAccountClientState() {
   state.libraryUI.loading = false;
 }
 
+let reconnectTimer = null;
+let reconnectBusy = false;
+let onlineWatchBound = false;
+
+function setOfflineUI(isOffline) {
+  state.offline = !!isOffline;
+  const pill = $('#offline-pill');
+  if (pill) pill.classList.toggle('hidden', !state.offline);
+  document.body.classList.toggle('is-offline', state.offline);
+}
+
+async function sessionWithTimeout() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, 4500);
+  try {
+    return await apiFetch('/api/auth/session', { signal: controller.signal });
+  } finally { clearTimeout(timer); }
+}
+
 async function startSignedIn(account) {
   clearAccountClientState();
   state.account = account;
   state.accounts = [account];
   refreshAccountUI();
   hideAuthGate();
+  await initOffline(account.id);
+  ensurePersistentStorage().catch(() => {});
   const [library, savedPlayer] = await Promise.all([
     apiFetch('/api/library'), apiFetch('/api/state'),
   ]);
   setLibrary(library, { notify: false });
   restorePlayer(savedPlayer);
   state.ready = true;
+  state.offlinePlayerDirty = false;
+  setOfflineUI(false);
+  await saveOfflineSnapshot({ account, library, player: capturePlayerSnapshot(), home: state.home });
   startRemoteBridge();
   await restoreSavedJam();
   await renderRoute();
+}
+
+// Offline start-up uses the last signed-in account and its saved snapshot.
+// A failed session request never blocks access to that account's downloads.
+async function startOffline(snapshot) {
+  clearAccountClientState();
+  const account = snapshot.account;
+  state.account = account;
+  state.accounts = [account];
+  refreshAccountUI();
+  hideAuthGate();
+  await initOffline(account.id);
+  setOfflineUI(true);
+  setLibrary(snapshot.library || { liked: [], playlists: [], savedAlbums: [], savedArtists: [], recent: [], recentSearches: [] }, { notify: false });
+  restorePlayer(snapshot.player || null);
+  state.home = snapshot.home || null;
+  state.ready = true;
+  state.offlinePlayerDirty = false;
+  bindOnlineReturn();
+  await renderRoute();
+}
+
+async function reconnectAndSync(account) {
+  if (!state.offline || reconnectBusy) return;
+  reconnectBusy = true;
+  try {
+    // Push newer local playback state before pulling the server copy, so an
+    // old server position cannot overwrite where the user is listening.
+    if (state.offlinePlayerDirty) {
+      try {
+        await apiFetch('/api/state', { method: 'PUT', body: capturePlayerSnapshot() });
+        state.offlinePlayerDirty = false;
+      } catch { return; }
+    }
+    const [library, savedPlayer] = await Promise.all([
+      apiFetch('/api/library'), apiFetch('/api/state'),
+    ]);
+    state.account = account;
+    state.accounts = [account];
+    refreshAccountUI();
+    setLibrary(library, { notify: false });
+    state.ready = true;
+    setOfflineUI(false);
+    if (state.player.playing) {
+      // Live local playback is the newest state; send it to the server.
+      state.offlinePlayerDirty = true;
+      persistStateNow().catch(() => {});
+    } else if (!state.offlinePlayerDirty && savedPlayer) {
+      restorePlayer(savedPlayer);
+    }
+    ensurePersistentStorage().catch(() => {});
+    await saveOfflineSnapshot({ account: state.account, library, player: capturePlayerSnapshot(), home: state.home });
+    startRemoteBridge();
+    await renderRoute();
+    toast('Back online. Library updated.', '', 'check', 2200);
+  } catch { /* Still offline; the next check tries again. */ }
+  finally { reconnectBusy = false; }
+}
+
+async function tryReconnect() {
+  if (!state.offline || reconnectBusy) return;
+  try {
+    const session = await sessionWithTimeout();
+    if (!session || !session.authenticated || !session.account) return;
+    await reconnectAndSync(session.account);
+  } catch { /* No connection yet. */ }
+}
+
+function bindOnlineReturn() {
+  if (onlineWatchBound) return;
+  onlineWatchBound = true;
+  window.addEventListener('online', () => { if (state.offline) tryReconnect(); });
+  // iOS can keep the app suspended while the network comes back. Check when
+  // the app becomes visible again and every 15 seconds while offline.
+  reconnectTimer = setInterval(() => { if (state.offline) tryReconnect(); }, 15000);
+  document.addEventListener('visibilitychange', () => {
+    if (state.offline && document.visibilityState === 'visible') tryReconnect();
+  });
 }
 
 async function handleAuthForm(form) {
@@ -426,6 +535,7 @@ async function signOut() {
   try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch { /* clear local view anyway */ }
   try { sessionStorage.removeItem('musify.jam'); } catch { /* ignore */ }
   try { localStorage.removeItem('musify.account'); } catch { /* ignore */ }
+  await resetOffline();
   closeModal();
   location.reload();
 }
@@ -580,6 +690,8 @@ async function handleAction(el) {
     case 'history-back': window.history.back(); break;
     case 'history-forward': window.history.forward(); break;
     case 'goto-search': navigate('/search'); break;
+    case 'goto-downloads': navigate('/downloads'); break;
+    case 'goto-library': navigate('/library'); break;
     case 'reload-home': case 'retry-route': await renderRoute(); break;
     case 'full-refresh': await fullRefresh(); break;
     case 'retry-search': await runSearch(state.search.query, state.search.filter); break;
@@ -735,6 +847,48 @@ async function handleAction(el) {
       await copyText(`https://music.youtube.com/playlist?list=${encodeURIComponent(id)}`, 'YouTube Music playlist link copied');
       break;
 
+    // Offline downloads
+    case 'download-track': {
+      const track = trackForId(id);
+      if (track) await queueTrackDownload(track);
+      break;
+    }
+    case 'download-collection':
+      await startCollectionDownload(null, (state.detail && (state.detail.title || state.detail.name)) || 'Collection');
+      break;
+    case 'cancel-collection': cancelCollectionDownload(); break;
+    case 'remove-download': {
+      const entry = downloadedTracks().find((item) => item.id === id);
+      const track = (entry && entry.track) || trackForId(id) || { id, title: 'this song' };
+      confirmRemoveDownload(track);
+      break;
+    }
+    case 'play-downloaded': {
+      const list = downloadedTracks().map((item) => item.track).filter((track) => track && track.id);
+      const at = list.findIndex((track) => track.id === id);
+      if (list.length) await playQueue(list, at < 0 ? 0 : at, { type: 'downloads', id: 'downloads', title: 'Downloads' });
+      break;
+    }
+    case 'play-downloads': {
+      const list = downloadedTracks().map((item) => item.track).filter((track) => track && track.id);
+      if (list.length) await playQueue(list, 0, { type: 'downloads', id: 'downloads', title: 'Downloads' });
+      break;
+    }
+    case 'clear-downloads':
+      openConfirm({
+        title: 'Clear all downloads?',
+        message: 'Every permanently downloaded song will be removed from this device. Temporary cache is separate and is not removed here. This cannot be undone.',
+        confirmLabel: 'Clear all downloads', danger: true,
+        onConfirm: async () => {
+          await clearDownloads();
+          closeModal();
+          toast('All downloads removed', '', 'trash', 1800);
+        },
+      });
+      break;
+    case 'retry-download': await retryDownload(id); break;
+    case 'cancel-download': cancelDownload(id); break;
+
     // Library
     case 'library-filter':
       state.libraryUI.filter = el.dataset.filter || 'all';
@@ -793,6 +947,15 @@ let bound = false;
 function bindEvents() {
   if (bound) return;
   bound = true;
+
+  window.addEventListener('offline', () => {
+    if (!state.ready || state.offline) return;
+    setOfflineUI(true);
+    if (state.account) saveOfflineSnapshot({ account: state.account, library: state.library, player: capturePlayerSnapshot(), home: state.home }).catch(() => {});
+    bindOnlineReturn();
+    toast('You are offline. Downloaded songs still play.', '', 'radio', 2600);
+  });
+  window.addEventListener('online', () => { if (state.offline) tryReconnect(); });
 
   window.addEventListener('musify:auth-required', () => {
     if (els.authGate && !els.authGate.classList.contains('hidden')) return;
@@ -998,6 +1161,9 @@ function bindEvents() {
 
 // ── Library change reactions ────────────────────────────────────────────────
 onLibraryChange(() => {
+  if (state.ready && state.account) {
+    saveOfflineSnapshot({ account: state.account, library: state.library, player: capturePlayerSnapshot(), home: state.home }).catch(() => {});
+  }
   if (state.route.name === 'library') {
     renderLibraryResults();
   } else if (state.route.name === 'liked') {
@@ -1020,15 +1186,42 @@ async function boot() {
     try { history.replaceState(null, '', '#/home'); } catch { /* ignore */ }
   }
   try {
-    const session = await apiFetch('/api/auth/session');
+    // Airplane mode or a known offline state: skip the network wait and open
+    // the saved profile right away.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const snapshot = await loadOfflineSnapshot();
+      if (snapshot) {
+        await startOffline(snapshot);
+        toast('You are offline. Playing from saved data.', '', 'radio', 2400);
+        return;
+      }
+    }
+    const session = await sessionWithTimeout();
     if (!session.authenticated || !session.account) {
       state.ready = false;
+      setOfflineUI(false);
       showAuthGate('login');
       return;
     }
     if (session.version) state.version = session.version;
-    await startSignedIn(session.account);
+    try {
+      await startSignedIn(session.account);
+    } catch (error) {
+      const snapshot = await loadOfflineSnapshot();
+      if (snapshot) {
+        await startOffline(snapshot);
+        toast('You are offline. Playing from saved data.', '', 'radio', 2400);
+        return;
+      }
+      throw error;
+    }
   } catch (error) {
+    const snapshot = await loadOfflineSnapshot();
+    if (snapshot) {
+      await startOffline(snapshot);
+      toast('You are offline. Playing from saved data.', '', 'radio', 2400);
+      return;
+    }
     els.view.innerHTML = `<div class="page">${emptyStateHTML({
       iconName: 'radio', title: 'Could not start Musify',
       text: error.message || 'The local server did not answer.',

@@ -11,6 +11,11 @@ import {
   sortPlaylists, sortSelectHTML,
 } from './core.js';
 import { playQueue, addToQueue, startRadio, updateCurrentRows } from './player.js';
+import {
+  isPermanentlyDownloaded, downloadStatusFor, downloadTrack, removeDownload, retryDownload,
+  cancelDownload, downloadCollection, cancelDownloads, downloadedTracks, failedDownloads,
+  pendingDownloads, fmtBytes, getStorageInfo, ensurePersistentStorage, onOfflineChange,
+} from './offline.js';
 
 const FILTERS = [['all', 'All'], ['songs', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists'], ['videos', 'Videos']];
 const TILE_STYLES = [
@@ -107,6 +112,9 @@ function homeHTML(data) {
   const recent = data.recent || [];
   const shelves = data.shelves || [];
   let body = '';
+  if (state.offline) {
+    body += `<div class="notice">${icon('radio')}<span>You are offline. Saved library and downloaded songs still work.</span><button class="text-btn" type="button" data-action="goto-downloads">Downloads</button></div>`;
+  }
   if (data.upstreamError) {
     body += `<div class="notice">${icon('radio')}<span>YouTube Music did not answer, so only your local music is shown. Check your connection, then retry.</span><button class="text-btn" type="button" data-action="reload-home">Retry</button></div>`;
   }
@@ -151,6 +159,17 @@ export async function renderHome(token) {
     updateCurrentRows();
   } catch (error) {
     if (token !== state.renderToken) return;
+    if (state.offline) {
+      if (state.home) {
+        els.view.innerHTML = homeHTML(state.home);
+        refreshLikeUI();
+        refreshSaveUI();
+        updateCurrentRows();
+        return;
+      }
+      els.view.innerHTML = `<div class="page">${emptyStateHTML({ iconName: 'radio', title: 'You are offline', text: 'Downloaded songs and your saved playlists are available. Connect to the internet to load Home.', actions: `<button class="pill-btn primary" type="button" data-action="goto-downloads">${icon('down')}<span>Downloads</span></button><button class="pill-btn" type="button" data-action="goto-library">Your Library</button>` })}</div>`;
+      return;
+    }
     els.view.innerHTML = `<div class="page">${emptyStateHTML({ iconName: 'radio', title: 'Home could not load', text: error.message || 'Try again in a moment.', actions: '<button class="pill-btn primary" type="button" data-action="retry-route">Try again</button>' })}</div>`;
   }
 }
@@ -177,9 +196,10 @@ function trackRowHTML(track, ctxKey, index, { showAlbum, showDate }) {
   const liked = isLiked(track.id);
   const explicit = track.isExplicit ? '<span class="explicit" title="Explicit">E</span>' : '';
   const title = esc(track.title || 'Untitled');
+  const offlineMark = isPermanentlyDownloaded(track.id) ? `<span class="offline-mark" title="Downloaded" aria-label="Downloaded">${icon('down')}</span>` : '';
   return `<tr class="track-row" data-action="row-play" data-ctx="${ctxKey}" data-index="${index}" data-id="${esc(track.id)}" tabindex="0" aria-label="Play ${title}">
     <td class="col-index"><span class="row-num">${index + 1}</span><span class="row-play-icon">${icon('play')}</span><span class="equalizer" aria-hidden="true"><i></i><i></i><i></i></span></td>
-    <td><div class="track-cell"><span class="track-art art-wrap">${artContents(track)}</span><div class="track-text"><span class="track-name">${title}${explicit}</span><span class="track-artist">${artistLinks(track)}</span></div></div></td>
+    <td><div class="track-cell"><span class="track-art art-wrap">${artContents(track)}</span><div class="track-text"><span class="track-name">${title}${explicit}${offlineMark}</span><span class="track-artist">${artistLinks(track)}</span></div></div></td>
     ${showAlbum ? `<td class="col-album">${albumLink(track)}</td>` : ''}
     ${showDate ? `<td class="col-date">${track.addedAt ? esc(fmtDate(track.addedAt)) : ''}</td>` : ''}
     <td class="col-like"><button class="icon-btn like-btn${liked ? ' is-liked' : ''}" type="button" data-action="toggle-like" data-id="${esc(track.id)}" aria-label="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}" aria-pressed="${liked}" title="${liked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}">${icon(liked ? 'heart-fill' : 'heart')}</button></td>
@@ -455,10 +475,50 @@ export async function getDetail(type, id, force = false) {
     return data;
   }).catch((error) => {
     detailCache.delete(key);
+    // Offline: build album, artist and local playlist pages from the local
+    // snapshot and downloaded track metadata.
+    if (state.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      const local = buildOfflineDetail(type, id);
+      if (local) { detailCache.set(key, Promise.resolve(local)); return local; }
+    }
     throw error;
   });
   detailCache.set(key, promise);
   return promise;
+}
+
+function buildOfflineDetail(type, id) {
+  const library = state.library || {};
+  const tracks = downloadedTracks().map((item) => item.track).filter((track) => track && track.id);
+  if (type === 'album') {
+    const found = tracks.filter((track) => track.album && track.album.id === id);
+    if (!found.length) return null;
+    const saved = (library.savedAlbums || []).find((album) => album.id === id) || {};
+    const first = found[0];
+    return {
+      ...saved, type: 'album', id, offline: true, tracks: found,
+      title: saved.title || saved.name || (first.album && first.album.name) || 'Album',
+      artist: saved.artist || first.artist || '',
+      thumbnail: saved.thumbnail || first.thumbnail || '',
+      year: saved.year || '',
+    };
+  }
+  if (type === 'artist') {
+    const saved = (library.savedArtists || []).find((artist) => artist.id === id) || {};
+    const found = tracks.filter((track) => (track.artists || []).some((artist) => artist && artist.id === id));
+    if (!found.length && !saved.id) return null;
+    return {
+      ...saved, id, type: 'artist', offline: true, top_tracks: found, albums: [], videos: [],
+      name: saved.name || saved.title || (found[0] && found[0].artist) || 'Artist',
+      thumbnail: saved.thumbnail || '', description: saved.description || 'Offline artist page. Only downloaded songs are shown.',
+    };
+  }
+  if (type === 'playlist') {
+    const playlist = (library.playlists || []).find((item) => item.id === id);
+    if (!playlist) return null;
+    return { ...playlist, type: 'playlist', local: true, offline: true, tracks: playlist.tracks || [], title: playlist.title || playlist.name || 'Playlist' };
+  }
+  return null;
 }
 
 function showErrorView(error, title = 'Could not load this page') {
@@ -524,6 +584,10 @@ function detailPageHTML(data, variant) {
       <button class="icon-btn icon-action" type="button" data-action="delete-playlist" data-id="${esc(data.id)}" title="Delete playlist" aria-label="Delete playlist">${icon('trash')}</button>`;
   } else if (variant === 'playlist') {
     actions += `<button class="icon-btn icon-action" type="button" data-action="copy-playlist-link" data-id="${esc(data.id)}" title="Copy YouTube Music link" aria-label="Copy YouTube Music link">${icon('link')}</button>`;
+  }
+  if (tracks.length) {
+    const allDownloaded = tracks.every((track) => track && track.id && isPermanentlyDownloaded(track.id));
+    actions += `<button class="pill-btn js-download-collection" type="button" data-action="download-collection" title="${allDownloaded ? 'All songs are downloaded. Open to remove them.' : 'Download all songs for offline listening'}">${icon(allDownloaded ? 'check' : 'down')}<span>${allDownloaded ? 'Downloaded' : 'Download'}</span></button>`;
   }
   const findLabel = 'Find in playlist';
   const findBox = tracks.length
@@ -1073,8 +1137,18 @@ export function openTrackMenu(track, anchor) {
   }
   items.push(
     { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
-    { sep: true },
   );
+  const status = downloadStatusFor(track.id);
+  if (isPermanentlyDownloaded(track.id)) {
+    items.push({ label: 'Available offline · Remove download', icon: 'trash', onClick: () => confirmRemoveDownload(track) });
+  } else if (status && (status.status === 'queued' || status.status === 'downloading')) {
+    items.push({ label: `Cancel download (${status.percent || 0}%)`, icon: 'close', onClick: () => { cancelDownload(track.id); toast('Download cancelled', '', 'close', 1400); } });
+  } else if (status && status.status === 'failed') {
+    items.push({ label: 'Retry download', icon: 'radio', onClick: () => { retryDownload(track.id); toast('Retrying download…', '', 'down', 1500); } });
+  } else {
+    items.push({ label: 'Download for offline listening', icon: 'down', onClick: () => queueTrackDownload(track) });
+  }
+  items.push({ sep: true });
   if (album) items.push({ label: 'Go to album', icon: 'disc', onClick: () => navigate(`/album/${encodeURIComponent(album.id)}`) });
   if (artist) items.push({ label: 'Go to artist', icon: 'user', onClick: () => navigate(`/artist/${encodeURIComponent(artist.id)}`) });
   items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });
@@ -1083,6 +1157,231 @@ export function openTrackMenu(track, anchor) {
   items.push({ label: 'Copy YouTube Music link', icon: 'link', onClick: () => copyTrackLink(track) });
   openMenu(anchor, items);
 }
+
+// ── Permanent downloads, collections and the Downloads page ──────────────────
+export async function queueTrackDownload(track) {
+  if (!track || !track.id) return;
+  const ok = await downloadTrack(track, { priority: 800 });
+  const status = downloadStatusFor(track.id);
+  if (isPermanentlyDownloaded(track.id)) { toast(`"${track.title || 'Song'}" is already downloaded.`, '', 'check'); return; }
+  if (ok) toast(`Downloading "${track.title || 'Song'}"…`, '', 'down', 1700);
+  else if (status && status.status === 'failed') toast(status.error || 'Could not start the download.', 'error', null, 3600);
+}
+
+export function confirmRemoveDownload(track) {
+  if (!track || !track.id) return;
+  openConfirm({
+    title: 'Remove download?',
+    message: `"${track.title || 'This song'}" will be removed from this device. You can download it again later.`,
+    confirmLabel: 'Remove download', danger: true,
+    onConfirm: async () => {
+      await removeDownload(track.id);
+      closeModal();
+      toast('Download removed', '', 'trash', 1600);
+    },
+  });
+}
+
+let collectionJob = null;
+let collectionRefreshTimer = null;
+let downloadsRefreshTimer = null;
+
+function collectionProgress() {
+  if (!collectionJob) return null;
+  const total = collectionJob.tracks.length;
+  let done = 0;
+  let failed = 0;
+  let active = 0;
+  let percentSum = 0;
+  let currentTitle = '';
+  for (const track of collectionJob.tracks) {
+    if (isPermanentlyDownloaded(track.id)) { done += 1; percentSum += 100; continue; }
+    const status = downloadStatusFor(track.id);
+    if (status && status.status === 'failed') { failed += 1; continue; }
+    if (status && (status.status === 'queued' || status.status === 'downloading')) {
+      active += 1;
+      percentSum += Math.max(0, Math.min(99, Number(status.percent) || 0));
+      if (!currentTitle && status.status === 'downloading') currentTitle = track.title || 'Song';
+      continue;
+    }
+    if (status && status.status === 'cancelled') { failed += 1; continue; }
+  }
+  const percent = total ? Math.round(percentSum / total) : 0;
+  return { total, done, failed, active, percent, currentTitle };
+}
+
+function collectionProgressHTML() {
+  const info = collectionProgress();
+  if (!info) return '';
+  const allDone = info.done >= info.total;
+  const currentText = allDone
+    ? `All ${info.total} songs are downloaded.`
+    : info.currentTitle ? `Downloading "${esc(info.currentTitle)}"` : info.active ? 'Waiting for the next song…' : 'Preparing downloads…';
+  return `<div class="collection-progress">
+    <div class="collection-line"><strong>${esc(collectionJob.title)}</strong><span>${info.done} of ${info.total} downloaded</span></div>
+    <div class="progress-track"><span style="width:${info.percent}%"></span></div>
+    <div class="collection-sub">${currentText}${info.failed ? ` · ${info.failed} failed` : ''}</div>
+    <p class="field-hint">Downloads run while Musify stays open. If the app closes, unfinished songs show as interrupted and can be retried in Downloads.</p>
+  </div>`;
+}
+
+function updateCollectionModal() {
+  if (!collectionJob) return;
+  const body = $('#download-collection-body');
+  if (!body) return;
+  body.innerHTML = collectionProgressHTML();
+  const info = collectionProgress();
+  const cancelButton = $('#collection-cancel');
+  if (cancelButton) cancelButton.hidden = !info || (info.active === 0 && info.failed === 0);
+  if (info && info.done >= info.total && !collectionJob.notified) {
+    collectionJob.notified = true;
+    toast(`Downloaded "${collectionJob.title}"`, '', 'check');
+  }
+}
+
+export async function startCollectionDownload(tracks = null, title = 'Collection') {
+  const source = tracks || (state.detail && state.detail.tracks) || [];
+  const seen = new Set();
+  const clean = [];
+  for (const track of source) {
+    if (!track || !track.id || seen.has(track.id)) continue;
+    seen.add(track.id);
+    clean.push(track);
+  }
+  if (!clean.length) { toast('No songs to download here.', '', 'note'); return; }
+  const missing = clean.filter((track) => !isPermanentlyDownloaded(track.id));
+  if (!missing.length) {
+    openConfirm({
+      title: 'Remove downloads?',
+      message: `All ${clean.length} songs in "${title}" are downloaded. Remove them from this device?`,
+      confirmLabel: 'Remove downloads', danger: true,
+      onConfirm: async () => {
+        for (const track of clean) await removeDownload(track.id);
+        closeModal();
+        toast('Downloads removed', '', 'trash', 1600);
+      },
+    });
+    return;
+  }
+  collectionJob = { title, tracks: clean, ids: new Set(clean.map((track) => track.id)), notified: false };
+  openModal(`<div class="modal-card download-collection-modal">
+    <div class="modal-head"><div><span class="eyebrow">Download collection</span><h3>${esc(title)}</h3></div><button class="icon-btn" type="button" data-action="close-modal" aria-label="Close">${icon('close')}</button></div>
+    <div class="modal-body"><div id="download-collection-body">${collectionProgressHTML()}</div></div>
+    <div class="modal-foot"><button class="pill-btn" type="button" data-action="close-modal">Close</button><button class="pill-btn danger" type="button" id="collection-cancel" data-action="cancel-collection">${icon('close')}<span>Cancel downloads</span></button></div>
+  </div>`, { onClose: () => { collectionJob = null; } });
+  updateCollectionModal();
+  await downloadCollection(clean, { title });
+  updateCollectionModal();
+}
+
+export function cancelCollectionDownload() {
+  if (!collectionJob) return;
+  cancelDownloads(Array.from(collectionJob.ids));
+  toast('Collection downloads cancelled', '', 'close', 1600);
+  updateCollectionModal();
+}
+
+function pendingDownloadRowHTML(item) {
+  const track = item.track || { id: item.id, title: 'Song' };
+  const percent = Math.max(0, Math.min(100, Number(item.percent) || 0));
+  const downloading = item.status === 'downloading';
+  const label = downloading ? `Downloading… ${percent}%` : 'Waiting…';
+  const size = item.total > 0 ? `${fmtBytes(item.loaded || 0)} of ${fmtBytes(item.total)}` : '';
+  return `<div class="download-row is-active" data-id="${esc(item.id)}">
+    <span class="track-art art-wrap">${artContents(track)}</span>
+    <span class="download-text"><span class="download-title">${esc(track.title || 'Untitled')}</span><span class="download-sub">${esc(track.artist || '')}${item.error ? ` · ${esc(item.error)}` : size ? ` · ${esc(size)}` : ''}</span>
+      <span class="progress-track"><span style="width:${percent}%"></span></span>
+    </span>
+    <span class="download-size">${item.status === 'failed' ? 'Failed' : esc(label)}</span>
+    <span class="download-actions">
+      ${item.status === 'failed'
+        ? `<button class="icon-btn" type="button" data-action="retry-download" data-id="${esc(item.id)}" title="Retry download" aria-label="Retry download">${icon('radio')}</button><button class="icon-btn" type="button" data-action="cancel-download" data-id="${esc(item.id)}" title="Dismiss" aria-label="Dismiss">${icon('close')}</button>`
+        : `<button class="icon-btn" type="button" data-action="cancel-download" data-id="${esc(item.id)}" title="Cancel download" aria-label="Cancel download">${icon('close')}</button>`}
+    </span>
+  </div>`;
+}
+
+function downloadedRowHTML(item) {
+  const track = item.track || { id: item.id, title: 'Song' };
+  const albumName = track.album && (track.album.name || track.album) || '';
+  return `<div class="download-row" data-id="${esc(item.id)}">
+    <button class="track-art art-wrap download-art-btn" type="button" data-action="play-downloaded" data-id="${esc(item.id)}" aria-label="Play ${esc(track.title || 'Untitled')}" title="Play">${artContents(track)}<span class="download-art-play">${icon('play')}</span></button>
+    <span class="download-text"><span class="download-title">${esc(track.title || 'Untitled')}</span><span class="download-sub">${esc(track.artist || 'Unknown artist')}${albumName ? ` · ${esc(albumName)}` : ''}</span></span>
+    <span class="download-dur">${track.duration > 0 ? fmtTime(track.duration) : ''}</span>
+    <span class="download-size">${fmtBytes(item.size)}</span>
+    <span class="download-actions">
+      <button class="icon-btn" type="button" data-action="play-downloaded" data-id="${esc(item.id)}" title="Play" aria-label="Play">${icon('play')}</button>
+      <button class="icon-btn" type="button" data-action="remove-download" data-id="${esc(item.id)}" title="Remove download" aria-label="Remove download">${icon('trash')}</button>
+    </span>
+  </div>`;
+}
+
+export async function renderDownloads(token, { soft = false } = {}) {
+  setHero('hsl(200 28% 22%)');
+  state.detail = null;
+  if (!soft) {
+    els.view.innerHTML = `<div class="page downloads-page"><div class="home-head"><div><p class="eyebrow">Offline</p><h1 class="page-title">Downloads</h1></div></div>${skeletonRowsHTML(4)}</div>`;
+  }
+  const info = await getStorageInfo();
+  if (token !== undefined && token !== null && token !== state.renderToken) return;
+  const downloads = downloadedTracks();
+  const pending = pendingDownloads();
+  const failed = failedDownloads();
+  const queuedRows = pending.map(pendingDownloadRowHTML).join('');
+  const failedRows = failed.map(pendingDownloadRowHTML).join('');
+  const estimateText = info.estimate && info.estimate.quota > 0
+    ? `${fmtBytes(info.estimate.usage)} used of about ${fmtBytes(info.estimate.quota)} available to this site`
+    : 'The browser did not give a storage estimate.';
+  const persistText = info.persisted
+    ? 'Persistent storage is on. The browser should keep downloads when free space is low.'
+    : info.persistentSupported
+      ? 'Persistent storage was not granted. The browser may remove files when the device is low on space. Keep some free space.'
+      : 'This browser does not offer persistent storage. Downloads stay until the browser clears site data.';
+  const activeSection = (pending.length || failed.length)
+    ? `<section class="downloads-section"><div class="section-head"><h2>In progress and retry</h2></div><div class="download-list">${queuedRows}${failedRows}</div></section>`
+    : '';
+  const list = downloads.length
+    ? `<div class="download-list">${downloads.map(downloadedRowHTML).join('')}</div>`
+    : emptyStateHTML({ iconName: 'down', title: 'No downloads yet', text: 'Open a song menu and choose Download for offline listening, or press Download on an album or playlist.', actions: '<button class="pill-btn primary" type="button" data-action="goto-search">Find music</button>' });
+  const html = `<div class="page downloads-page">
+    <div class="home-head">
+      <div><p class="eyebrow">Offline</p><h1 class="page-title">Downloads</h1><p class="detail-sub">${plural(downloads.length, 'song')} ready without the internet${info.downloadBytes ? ` · ${fmtBytes(info.downloadBytes)}` : ''}</p></div>
+      <div class="downloads-head-actions">
+        ${downloads.length ? `<button class="pill-btn primary" type="button" data-action="play-downloads">${icon('play')}<span>Play all</span></button>` : ''}
+        ${downloads.length ? `<button class="pill-btn danger" type="button" data-action="clear-downloads">${icon('trash')}<span>Clear all</span></button>` : ''}
+      </div>
+    </div>
+    ${state.offline ? noticeHTML('You are offline. Downloaded songs and your saved library are available. Reconnect to get new music.', '') : ''}
+    <div class="storage-grid">
+      <div class="storage-card"><span class="eyebrow">Permanent downloads</span><strong>${plural(info.downloadCount, 'song')}</strong><small>${fmtBytes(info.downloadBytes)} on this device</small></div>
+      <div class="storage-card"><span class="eyebrow">Temporary cache</span><strong>${plural(info.tempCount, 'song')}</strong><small>${fmtBytes(info.tempBytes)} · next 30 queue songs max</small></div>
+      <div class="storage-card"><span class="eyebrow">Device storage</span><strong>${info.estimate ? fmtBytes(info.estimate.usage) : 'Unknown'}</strong><small>${esc(estimateText)}</small></div>
+    </div>
+    <p class="field-hint storage-persist">${esc(persistText)}</p>
+    ${activeSection}
+    <section class="downloads-section"><div class="section-head"><h2>Downloaded songs</h2><span class="muted">${plural(downloads.length, 'song')}</span></div>${list}</section>
+    <p class="field-hint">Permanent downloads are never removed by temporary cache cleanup. Temporary songs are deleted as the queue moves on.</p>
+  </div>`;
+  const scroll = soft ? els.main.scrollTop : 0;
+  els.view.innerHTML = html;
+  if (soft) els.main.scrollTop = scroll;
+  refreshLikeUI();
+  updateCurrentRows();
+}
+
+onOfflineChange(({ kind }) => {
+  if (kind !== 'download' && kind !== 'storage' && kind !== 'temp') return;
+  if (collectionJob) {
+    clearTimeout(collectionRefreshTimer);
+    collectionRefreshTimer = setTimeout(updateCollectionModal, 40);
+  }
+  if (kind !== 'temp' && state.route.name === 'downloads' && state.ready) {
+    clearTimeout(downloadsRefreshTimer);
+    downloadsRefreshTimer = setTimeout(() => {
+      if (state.route.name === 'downloads') renderDownloads(state.renderToken, { soft: true }).catch(() => {});
+    }, 150);
+  }
+});
 
 // ── Playlist dialogs ────────────────────────────────────────────────────────
 export function openAddToPlaylist(track) {

@@ -24,7 +24,9 @@ export const els = {
 export const state = {
   route: { name: 'home', id: '', query: {} },
   ready: false,
-  version: '1.0.3',
+  offline: false,
+  offlinePlayerDirty: false,
+  version: '1.0.5',
   account: null,
   accounts: [],
   library: null,
@@ -717,7 +719,7 @@ export function openRenameAccountModal(account) {
 }
 
 // ── Routing helpers ─────────────────────────────────────────────────────────
-const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'jam']);
+const ROUTES = new Set(['home', 'search', 'library', 'liked', 'album', 'artist', 'playlist', 'local', 'browse', 'jam', 'downloads']);
 
 export function parseRoute() {
   const raw = location.hash.replace(/^#\/?/, '') || 'home';

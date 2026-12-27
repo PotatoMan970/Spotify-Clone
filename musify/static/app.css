@@ -998,3 +998,51 @@ body.auth-open { overflow: hidden; }
   .auth-card { padding: 22px 18px; margin: auto 0; }
   .account-manage-actions { flex-direction: column; }
 }
+
+/* ── Offline mode, downloads and storage ─────────────────────────────────── */
+.offline-pill {
+  display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 999px;
+  background: rgba(255,255,255,.12); color: #ffd9a0; font-size: 11px; font-weight: 700; letter-spacing: .03em;
+  border: 1px solid rgba(255,217,160,.28); flex: 0 0 auto;
+}
+.offline-mark { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin-left: 6px; border-radius: 50%; background: rgba(30,215,96,.16); color: var(--accent); vertical-align: middle; }
+.offline-mark .ic { width: 12px; height: 12px; stroke-width: 2.6; }
+.downloads-page { display: flex; flex-direction: column; gap: 18px; }
+.downloads-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.storage-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.storage-card { display: flex; flex-direction: column; gap: 5px; padding: 14px 16px; border-radius: 12px; background: rgba(255,255,255,.05); border: 1px solid var(--border); min-width: 0; }
+.storage-card strong { font-size: 19px; font-weight: 800; color: #fff; }
+.storage-card small { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.storage-persist { margin: -4px 0 0; }
+.downloads-section { display: flex; flex-direction: column; gap: 8px; }
+.download-list { display: flex; flex-direction: column; gap: 2px; border-radius: 10px; background: rgba(255,255,255,.03); padding: 6px; }
+.download-row { display: grid; grid-template-columns: 46px minmax(0, 1fr) 52px 72px auto; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 8px; }
+.download-row:hover { background: rgba(255,255,255,.06); }
+.download-row.is-active { grid-template-columns: 46px minmax(0, 1fr) 120px auto; }
+.download-art-btn { position: relative; width: 46px; height: 46px; border: 0; padding: 0; border-radius: 6px; overflow: hidden; background: #222; color: #fff; }
+.download-art-play { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.42); opacity: 0; transition: opacity .15s; }
+.download-art-btn:hover .download-art-play, .download-art-btn:focus-visible .download-art-play { opacity: 1; }
+.download-art-play .ic { width: 20px; height: 20px; fill: currentColor; stroke: none; }
+.download-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.download-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download-dur, .download-size { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.download-actions { display: inline-flex; align-items: center; gap: 2px; justify-self: end; }
+.progress-track { display: block; width: 100%; height: 5px; border-radius: 999px; background: rgba(255,255,255,.12); overflow: hidden; }
+.progress-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s; }
+.download-row .progress-track { margin-top: 4px; }
+.collection-progress { display: flex; flex-direction: column; gap: 9px; }
+.collection-line { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.collection-line span { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.collection-sub { color: var(--muted); font-size: 12px; }
+.download-collection-modal .field-hint { margin: 2px 0 0; }
+@media (max-width: 900px) {
+  .storage-grid { grid-template-columns: 1fr; }
+  .download-row { grid-template-columns: 42px minmax(0, 1fr) auto; gap: 10px; padding: 8px 6px; }
+  .download-row.is-active { grid-template-columns: 42px minmax(0, 1fr) auto; }
+  .download-row .download-dur, .download-row .download-size { display: none; }
+  .download-row .track-art, .download-art-btn { width: 42px; height: 42px; }
+  .downloads-head-actions { width: 100%; }
+  .downloads-head-actions .pill-btn { flex: 1 1 auto; justify-content: center; }
+  .detail-actions .js-download-collection { width: 100%; justify-content: center; }
+}

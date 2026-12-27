@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.3";
+pub const VERSION: &str = "1.0.5";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -994,7 +994,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
         if parts.len() == 2 && method == "GET" {
             let backend = state.backend.lock().map_err(|_| AppError::internal("data lock failed"))?;
             let mut payload = backend.accounts_payload();
-            payload.set("downloads", b(false));
+            payload.set("downloads", b(true));
             return Ok(Response::json(200, &payload));
         }
         if parts.len() == 2 && method == "POST" {
@@ -1004,7 +1004,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
             let mut backend = state.backend.lock().map_err(|_| AppError::internal("data lock failed"))?;
             let account = backend.create_account(&name, password)?;
             let mut payload = backend.accounts_payload();
-            payload.set("downloads", b(false));
+            payload.set("downloads", b(true));
             payload.set("account", account);
             return Ok(Response::json(201, &payload));
         }
@@ -1056,7 +1056,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
                 let name = text_field(&body, "name");
                 let account = backend.rename_account(&account_id, &name)?;
                 let mut payload = backend.accounts_payload();
-                payload.set("downloads", b(false));
+                payload.set("downloads", b(true));
                 payload.set("account", account);
                 return Ok(Response::json(200, &payload));
             }
@@ -1064,7 +1064,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
                 backend.delete_account(&account_id)?;
                 backend.delete_sessions_for_account(&account_id);
                 let mut payload = backend.accounts_payload();
-                payload.set("downloads", b(false));
+                payload.set("downloads", b(true));
                 return Ok(Response::json(200, &payload));
             }
         }
