@@ -191,15 +191,16 @@ function albumLink(track) {
   return album && album.name ? esc(album.name) : '';
 }
 
-function trackRowHTML(track, ctxKey, index, { showAlbum, showDate }) {
+function trackRowHTML(track, ctxKey, index, { showAlbum, showDate, playlistId = null, reorder = false }) {
   rememberTrack(track);
   const liked = isLiked(track.id);
   const disliked = isDisliked(track.id);
   const explicit = track.isExplicit ? '<span class="explicit" title="Explicit">E</span>' : '';
   const title = esc(track.title || 'Untitled');
   const offlineMark = isPermanentlyDownloaded(track.id) ? `<span class="offline-mark" title="Downloaded" aria-label="Downloaded">${icon('down')}</span>` : '';
-  return `<tr class="track-row" data-action="row-play" data-ctx="${ctxKey}" data-index="${index}" data-id="${esc(track.id)}" tabindex="0" aria-label="Play ${title}">
-    <td class="col-index"><span class="row-num">${index + 1}</span><span class="row-play-icon">${icon('play')}</span><span class="equalizer" aria-hidden="true"><i></i><i></i><i></i></span></td>
+  const dragHandle = reorder ? `<span class="row-drag-handle" draggable="true" data-action="drag-handle" title="Drag to reorder" aria-label="Drag to reorder">${icon('queue')}</span>` : '';
+  return `<tr class="track-row${reorder ? ' is-reorderable' : ''}" data-action="row-play" data-ctx="${ctxKey}" data-index="${index}" data-id="${esc(track.id)}"${playlistId ? ` data-playlist="${esc(playlistId)}"` : ''} tabindex="0" aria-label="Play ${title}">
+    <td class="col-index">${dragHandle}<span class="row-num">${index + 1}</span><span class="row-play-icon">${icon('play')}</span><span class="equalizer" aria-hidden="true"><i></i><i></i><i></i></span></td>
     <td><div class="track-cell"><span class="track-art art-wrap">${artContents(track)}</span><div class="track-text"><span class="track-name">${title}${explicit}${offlineMark}</span><span class="track-artist">${artistLinks(track)}</span></div></div></td>
     ${showAlbum ? `<td class="col-album">${albumLink(track)}</td>` : ''}
     ${showDate ? `<td class="col-date">${track.addedAt ? esc(fmtDate(track.addedAt)) : ''}</td>` : ''}
@@ -208,7 +209,7 @@ function trackRowHTML(track, ctxKey, index, { showAlbum, showDate }) {
   </tr>`;
 }
 
-export function trackRowsHTML(visibleTracks, source, { ctxKey = null, allTracks = null, showAlbum = true, showDate = false, header = true } = {}) {
+export function trackRowsHTML(visibleTracks, source, { ctxKey = null, allTracks = null, showAlbum = true, showDate = false, header = true, playlistId = null, reorder = false } = {}) {
   const visible = (visibleTracks || []).filter((track) => track && track.id);
   const full = (allTracks || visible).filter((track) => track && track.id);
   if (!visible.length) return '';
@@ -217,7 +218,7 @@ export function trackRowsHTML(visibleTracks, source, { ctxKey = null, allTracks 
   const rows = visible.map((track) => {
     let index = full.indexOf(track);
     if (index < 0) index = 0;
-    return trackRowHTML(track, key, index, { showAlbum, showDate });
+    return trackRowHTML(track, key, index, { showAlbum, showDate, playlistId, reorder });
   }).join('');
   const head = header
     ? `<thead><tr><th class="col-index">#</th><th>Title</th>${showAlbum ? '<th class="col-album-h">Album</th>' : ''}${showDate ? '<th class="col-date-h">Date added</th>' : ''}<th class="col-like">${icon('heart')}</th><th class="col-duration">${icon('clock')}</th></tr></thead>`
@@ -596,8 +597,10 @@ function detailPageHTML(data, variant) {
   const findBox = tracks.length
     ? `<div class="detail-find">${icon('search')}<input id="find-input" type="search" placeholder="${findLabel}" autocomplete="off" aria-label="${findLabel}"><button class="icon-btn" type="button" data-action="clear-find" aria-label="Clear find">${icon('close')}</button></div>`
     : '';
+  const playlistId = variant === 'local' ? data.id : null;
+  const reorder = variant === 'local' && data.id !== 'disliked-songs';
   const tracksHTML = tracks.length
-    ? trackRowsHTML(tracks, source, { ctxKey, showDate, header: true })
+    ? trackRowsHTML(tracks, source, { ctxKey, showDate, header: true, playlistId, reorder })
     : (variant === 'local' && data.id === 'disliked-songs'
       ? emptyStateHTML({ iconName: 'thumb-down', title: 'No disliked songs', text: 'Tap the thumbs down on a song you do not want to hear again.', actions: '<button class="pill-btn primary" type="button" data-action="goto-search">Find music</button>' })
       : emptyTracksHTML(variant));
@@ -675,10 +678,12 @@ export function applyDetailFind(query) {
   if (!full.length) return;
   const source = detailSource(detail, detail.type || 'playlist');
   const showDate = detail.type === 'liked' || detail.type === 'local' || detail.local === true;
+  const playlistId = state.route.name === 'local' ? state.route.id : null;
   const clearButton = $('.detail-find [data-action="clear-find"]');
   if (clearButton) clearButton.hidden = !state.detailQuery;
   if (!state.detailQuery.trim()) {
-    container.innerHTML = trackRowsHTML(full, source, { ctxKey: state.detailCtxKey, showDate, header: true });
+    const reorder = !!playlistId && playlistId !== 'disliked-songs';
+    container.innerHTML = trackRowsHTML(full, source, { ctxKey: state.detailCtxKey, showDate, header: true, playlistId, reorder });
     refreshLikeUI();
     updateCurrentRows();
     return;
@@ -689,7 +694,7 @@ export function applyDetailFind(query) {
     return;
   }
   const summary = `<p class="find-summary">Showing ${filtered.length} of ${full.length} songs for "${esc(state.detailQuery)}". <button class="text-btn" type="button" data-action="clear-find">Clear</button></p>`;
-  container.innerHTML = summary + trackRowsHTML(filtered, source, { ctxKey: state.detailCtxKey, allTracks: full, showDate, header: true });
+  container.innerHTML = summary + trackRowsHTML(filtered, source, { ctxKey: state.detailCtxKey, allTracks: full, showDate, header: true, playlistId });
   refreshLikeUI();
   updateCurrentRows();
 }
@@ -1133,7 +1138,7 @@ export async function copyTrackLink(track) {
   } catch { toast('Could not copy the link.', 'error'); }
 }
 
-export function openTrackMenu(track, anchor) {
+export function openTrackMenu(track, anchor, { playlist = null, index = null } = {}) {
   if (!track) return;
   const artist = (track.artists || []).find((item) => item && item.id);
   const album = track.album && track.album.id ? track.album : null;
@@ -1156,6 +1161,16 @@ export function openTrackMenu(track, anchor) {
   items.push(
     { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
   );
+  if (playlist && playlist.id && playlist.id !== 'disliked-songs') {
+    const tracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
+    let at = Number.isInteger(index) && index >= 0 && index < tracks.length && tracks[index] && tracks[index].id === track.id
+      ? index : tracks.findIndex((item) => item && item.id === track.id);
+    items.push({ label: 'Remove from this playlist', icon: 'trash', danger: true, onClick: () => removeTrackFromPlaylist(playlist.id, track, at >= 0 ? at : null) });
+    if (at >= 0) {
+      items.push({ label: 'Move up', icon: 'up', disabled: at === 0, onClick: () => reorderPlaylistTrack(playlist.id, at, at - 1) });
+      items.push({ label: 'Move down', icon: 'down', disabled: at === tracks.length - 1, onClick: () => reorderPlaylistTrack(playlist.id, at, at + 1) });
+    }
+  }
   const status = downloadStatusFor(track.id);
   if (isPermanentlyDownloaded(track.id)) {
     items.push({ label: 'Available offline · Remove download', icon: 'trash', onClick: () => confirmRemoveDownload(track) });
@@ -1487,6 +1502,25 @@ export async function savePlaylistForm(form) {
   } finally {
     state.modal.submitting = false;
   }
+}
+
+export function removeTrackFromPlaylist(playlistId, track, index = null) {
+  const playlist = findLocalPlaylist(playlistId);
+  if (!playlist || !track || !track.id) return;
+  const name = playlist.title || playlist.name || 'playlist';
+  const change = { kind: 'playlist-remove-track', playlistId, videoId: track.id, track };
+  if (Number.isInteger(index)) change.index = index;
+  enqueueLibraryChange(change);
+  toast(`Removed from ${name}`, '', 'trash', 1700);
+}
+
+export function reorderPlaylistTrack(playlistId, from, to) {
+  const playlist = findLocalPlaylist(playlistId);
+  const tracks = (playlist && playlist.tracks) || [];
+  if (!playlist || !Number.isInteger(from) || !Number.isInteger(to) || from === to) return false;
+  if (from < 0 || to < 0 || from >= tracks.length || to >= tracks.length) return false;
+  enqueueLibraryChange({ kind: 'playlist-reorder', playlistId, from, to });
+  return true;
 }
 
 export function openPlaylistMenu(playlist, anchor) {

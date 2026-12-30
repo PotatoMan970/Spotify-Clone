@@ -26,7 +26,7 @@ export const state = {
   ready: false,
   offline: false,
   offlinePlayerDirty: false,
-  version: '1.0.9',
+  version: '1.0.10',
   account: null,
   accounts: [],
   library: null,

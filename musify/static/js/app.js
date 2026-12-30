@@ -27,7 +27,7 @@ import {
   toggleLikeCurrent, toggleDislikeById, toggleDislikeCurrent, toggleSaveAlbumById, toggleFollowArtistById, playCard, openTrackMenu, openAddToPlaylist,
   addTrackToPlaylist, openPlaylistEditor, savePlaylistForm, openPlaylistMenu, confirmDeletePlaylist,
   openSavedItemMenu, applyDetailFind, renderDownloads, startCollectionDownload, cancelCollectionDownload,
-  queueTrackDownload, confirmRemoveDownload,
+  queueTrackDownload, confirmRemoveDownload, reorderPlaylistTrack,
 } from './pages.js';
 
 // ── Navigation chrome ───────────────────────────────────────────────────────
@@ -289,6 +289,13 @@ async function copyText(text, successMessage) {
   } catch {
     toast('Could not copy the link.', 'error');
   }
+}
+
+function trackMenuContext(el) {
+  const row = el && typeof el.closest === 'function' ? el.closest('.track-row') : null;
+  const playlist = row && row.dataset.playlist ? findLocalPlaylist(row.dataset.playlist) : null;
+  const index = row ? Number(row.dataset.index) : NaN;
+  return { playlist, index: Number.isInteger(index) ? index : null };
 }
 
 function detailContext() {
@@ -815,9 +822,10 @@ async function handleAction(el) {
     // Catalogue cards and track rows
     case 'play-card': await playCard(el.dataset.type || 'track', id, el); break;
     case 'row-play': await handleRowPlay(el.dataset.ctx, Number(el.dataset.index), id); break;
+    case 'drag-handle': break;
     case 'track-menu': {
       const track = trackForId(id);
-      if (track) openTrackMenu(track, el);
+      if (track) openTrackMenu(track, el, trackMenuContext(el));
       break;
     }
     case 'track-menu-current': {
@@ -1117,7 +1125,54 @@ function bindEvents() {
     if (!row) return;
     event.preventDefault();
     const track = trackForId(row.dataset.id);
-    if (track) openTrackMenu(track, { left: event.clientX, top: event.clientY, right: event.clientX, bottom: event.clientY, width: 0 });
+    const context = trackMenuContext(row);
+    if (track) openTrackMenu(track, { left: event.clientX, top: event.clientY, right: event.clientX, bottom: event.clientY, width: 0 }, context);
+  });
+
+  // Drag a playlist row to reorder it. The row menu also has Move up and Move down.
+  let playlistDrag = null;
+  document.addEventListener('dragstart', (event) => {
+    const handle = event.target instanceof Element ? event.target.closest('.row-drag-handle[draggable="true"]') : null;
+    const row = handle ? handle.closest('.track-row[data-playlist]') : null;
+    if (!row) return;
+    const from = Number(row.dataset.index);
+    if (!Number.isInteger(from)) return;
+    playlistDrag = { playlistId: row.dataset.playlist, from };
+    row.classList.add('dragging');
+    try {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', String(from));
+      event.dataTransfer.setDragImage(row, 16, 16);
+    } catch { /* ignore */ }
+  });
+  document.addEventListener('dragend', () => {
+    playlistDrag = null;
+    $$('.track-row.dragging').forEach((item) => item.classList.remove('dragging'));
+    $$('.track-row.drag-over').forEach((item) => item.classList.remove('drag-over'));
+  });
+  document.addEventListener('dragover', (event) => {
+    const row = event.target instanceof Element ? event.target.closest('.track-row[data-playlist]') : null;
+    if (!row || !playlistDrag || row.dataset.playlist !== playlistDrag.playlistId) return;
+    event.preventDefault();
+    try { event.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+    $$('.track-row.drag-over').forEach((item) => { if (item !== row) item.classList.remove('drag-over'); });
+    row.classList.add('drag-over');
+  });
+  document.addEventListener('dragleave', (event) => {
+    const row = event.target instanceof Element ? event.target.closest('.track-row') : null;
+    if (row) row.classList.remove('drag-over');
+  });
+  document.addEventListener('drop', (event) => {
+    const row = event.target instanceof Element ? event.target.closest('.track-row[data-playlist]') : null;
+    if (!row || !playlistDrag || row.dataset.playlist !== playlistDrag.playlistId) return;
+    event.preventDefault();
+    const from = playlistDrag.from;
+    const to = Number(row.dataset.index);
+    const playlistId = playlistDrag.playlistId;
+    playlistDrag = null;
+    $$('.track-row.dragging').forEach((item) => item.classList.remove('dragging'));
+    $$('.track-row.drag-over').forEach((item) => item.classList.remove('drag-over'));
+    if (Number.isInteger(from) && Number.isInteger(to) && from !== to) reorderPlaylistTrack(playlistId, from, to);
   });
 
   // Drag to reorder upcoming songs in the queue.

@@ -75,7 +75,7 @@ def main():
 
         status, _, health = request(port, "GET", "/api/health")
         assert status == 200, (status, health)
-        assert health["ok"] is True and health["version"] == "1.0.9", health
+        assert health["ok"] is True and health["version"] == "1.0.10", health
         print("health OK:", health["version"])
 
         status, _, reg = request(port, "POST", "/api/auth/register", {"name": "RokuTest", "password": "secret123"})

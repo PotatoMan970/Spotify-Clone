@@ -297,7 +297,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .panel { background: rgba(0,0,0,.12); border-radius: 8px; }
 .track-panel { padding: 4px 6px 8px; }
 .track-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-.track-table col.col-num-w { width: 42px; }
+.track-table col.col-num-w { width: 52px; }
 .track-table col.col-like-w { width: 70px; }
 .track-table col.col-dur-w { width: 88px; }
 .track-table col.col-album-w { width: 24%; }
@@ -346,6 +346,12 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 @keyframes heartPop { 50% { transform: scale(1.35); } }
 .row-more { opacity: 0; }
 .track-row:hover .row-more, .row-more:focus-visible, .row-more.open { opacity: 1; }
+.row-drag-handle { display: inline-flex; align-items: center; vertical-align: middle; width: 16px; margin-right: 4px; color: var(--muted); cursor: grab; opacity: 0; transition: opacity .12s; }
+.row-drag-handle .ic { width: 16px; height: 16px; }
+.track-row:hover .row-drag-handle, .row-drag-handle:focus-visible { opacity: 1; }
+.track-row.dragging { opacity: .4; }
+.track-row.drag-over { background: rgba(30,215,96,.12); }
+.track-row.drag-over td { box-shadow: inset 0 2px 0 var(--accent); }
 .col-duration .dur { display: inline-block; vertical-align: middle; font-variant-numeric: tabular-nums; }
 .col-duration .icon-btn { vertical-align: middle; margin-left: 2px; }
 
@@ -515,6 +521,8 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
 .menu-item:hover .ic { color: #fff; }
 .menu-item.danger { color: #ff8f99; }
 .menu-item.danger .ic { color: #ff8f99; }
+.menu-item:disabled { opacity: .4; cursor: default; }
+.menu-item:disabled:hover { background: transparent; color: #eee; }
 .menu-sep { height: 1px; background: rgba(255,255,255,.1); margin: 4px 6px; }
 
 /* Quick search modal */
@@ -704,6 +712,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
   .track-name { font-size: 14px; }
   .track-artist { font-size: 12px; }
   .row-more, .col-like .like-btn, .col-like .dislike-btn { opacity: 1; }
+  .row-drag-handle { display: none !important; }
   .track-row:hover .row-num { display: inline; }
   .track-row:hover .row-play-icon { display: none; }
   .track-row.is-current .row-num { display: none; }
