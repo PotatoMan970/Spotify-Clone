@@ -1008,7 +1008,6 @@ export function refreshLibraryIfOpen() {
 
 // ── Catalogue actions ───────────────────────────────────────────────────────
 export async function handleRowPlay(ctxKey, index, trackId) {
-  if (isDisliked(trackId)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
   const context = ctxKey ? contexts.get(ctxKey) : null;
   if (!context) {
     const track = trackForId(trackId);
@@ -1100,7 +1099,6 @@ export async function playCard(type, id, button = null) {
   if (type === 'track') {
     const track = trackForId(id) || ensureEntity('track', id);
     if (!track) { toast('This song is not available right now.', 'error'); return; }
-    if (isDisliked(track.id)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
     playQueue([track], 0, { type: 'track', id: track.id, title: track.title });
     return;
   }
@@ -1119,7 +1117,7 @@ export async function playCard(type, id, button = null) {
       tracks = detail.top_tracks || [];
       source = { type: 'artist', id, title: detail.name || detail.title || title };
     } else if (type === 'playlist') {
-      if ((item && item.local) || String(id).startsWith('local-')) {
+      if ((item && item.local) || String(id).startsWith('local-') || id === 'disliked-songs') {
         const playlist = findLocalPlaylist(id);
         tracks = (playlist && playlist.tracks) || [];
         source = { type: 'playlist', id, title: (playlist && (playlist.title || playlist.name)) || title };
@@ -1160,22 +1158,20 @@ export function openTrackMenu(track, anchor) {
   const inJam = !!(state.jam && state.jam.active);
   const jamOwner = inJam && state.jam.role === 'owner';
   const items = [];
-  if (!disliked) {
-    if (inJam) {
-      if (jamOwner) {
-        items.push({ label: 'Play now for everyone', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
-      }
-      items.push({ label: 'Add to jam queue', icon: 'queue', onClick: () => addToQueue(track, false) });
-      items.push({ label: 'Play next in jam', icon: 'queue', onClick: () => addToQueue(track, true) });
-    } else {
-      items.push({ label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
-      items.push({ label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) });
-      items.push({ label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+  if (inJam) {
+    if (jamOwner) {
+      items.push({ label: 'Play now for everyone', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
     }
-    items.push(
-      { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
-    );
+    items.push({ label: 'Add to jam queue', icon: 'queue', onClick: () => addToQueue(track, false) });
+    items.push({ label: 'Play next in jam', icon: 'queue', onClick: () => addToQueue(track, true) });
+  } else {
+    items.push({ label: 'Play now', icon: 'play', onClick: () => playQueue([track], 0, { type: 'track', id: track.id, title: track.title }) });
+    items.push({ label: 'Play next', icon: 'queue', onClick: () => addToQueue(track, true) });
+    items.push({ label: 'Add to queue', icon: 'queue', onClick: () => addToQueue(track, false) });
   }
+  items.push(
+    { label: 'Add to playlist', icon: 'plus', onClick: () => openAddToPlaylist(track) },
+  );
   const status = downloadStatusFor(track.id);
   if (isPermanentlyDownloaded(track.id)) {
     items.push({ label: 'Available offline · Remove download', icon: 'trash', onClick: () => confirmRemoveDownload(track) });
@@ -1189,7 +1185,7 @@ export function openTrackMenu(track, anchor) {
   items.push({ sep: true });
   if (album) items.push({ label: 'Go to album', icon: 'disc', onClick: () => navigate(`/album/${encodeURIComponent(album.id)}`) });
   if (artist) items.push({ label: 'Go to artist', icon: 'user', onClick: () => navigate(`/artist/${encodeURIComponent(artist.id)}`) });
-  if (!disliked) items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });
+  items.push({ label: 'Start song radio', icon: 'radio', onClick: () => startRadio(track) });
   items.push({ sep: true });
   items.push({ label: disliked ? 'Remove from Disliked Songs' : 'Dislike song', icon: disliked ? 'thumb-down-fill' : 'thumb-down', onClick: () => toggleDislikeById(track.id) });
   items.push({ label: liked ? 'Remove from Liked Songs' : 'Save to Liked Songs', icon: liked ? 'heart-fill' : 'heart', onClick: () => toggleLikeById(track.id) });

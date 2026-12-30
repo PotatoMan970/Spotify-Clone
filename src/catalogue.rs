@@ -561,7 +561,7 @@ impl Catalogue {
             "--socket-timeout".to_string(),
             "15".to_string(),
             "-f".to_string(),
-            "bestaudio/best".to_string(),
+            "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best".to_string(),
             "-o".to_string(),
             path.to_string_lossy().to_string(),
             target,
@@ -575,5 +575,79 @@ impl Catalogue {
             return Err(AppError::new(502, message));
         }
         Ok(path)
+    }
+
+    fn has_mp4_header(path: &Path) -> bool {
+        let mut buffer = [0u8; 12];
+        if let Ok(mut file) = fs::File::open(path) {
+            if let Ok(count) = file.read(&mut buffer[..]) {
+                return count >= 8 && &buffer[4..8] == b"ftyp";
+            }
+        }
+        false
+    }
+
+    fn convert_with_ffmpeg(&self, input: &Path, output: &Path) -> bool {
+        let ffmpeg = env::var_os("MUSIFY_FFMPEG")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+        let temp = output.with_extension(format!("{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&temp);
+        let mut command = Command::new(ffmpeg);
+        command.args(["-y", "-hide_banner", "-loglevel", "error", "-i"]);
+        command.arg(input);
+        command.args(["-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]);
+        command.arg(&temp).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(value)) => break Some(value),
+                Ok(None) => {
+                    if started.elapsed() > Duration::from_secs(120) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break None,
+            }
+        };
+        let ok = status.map(|value| value.success()).unwrap_or(false);
+        if ok && temp.is_file() && fs::metadata(&temp).map(|meta| meta.len() > 0).unwrap_or(false) {
+            if fs::rename(&temp, output).is_ok() {
+                return true;
+            }
+        }
+        let _ = fs::remove_file(&temp);
+        false
+    }
+
+    /// Audio file for Roku players, which play AAC in an MP4 container reliably.
+    /// New downloads prefer M4A. Older cached WebM files are converted with
+    /// ffmpeg when it is available. If conversion is not possible, the original
+    /// file is returned so browsers and other clients keep working.
+    pub fn roku_audio_path(&self, video_id: &str) -> Result<PathBuf, AppError> {
+        let source = self.audio_path(video_id)?;
+        if Self::has_mp4_header(&source) {
+            return Ok(source);
+        }
+        let converted = self.audio_dir.join(format!("{}.m4a", video_id));
+        if fs::metadata(&converted).map(|meta| meta.len() > 0).unwrap_or(false) {
+            return Ok(converted);
+        }
+        let _guard = self.download_lock.lock().map_err(|_| AppError::internal("audio lock failed"))?;
+        if fs::metadata(&converted).map(|meta| meta.len() > 0).unwrap_or(false) {
+            return Ok(converted);
+        }
+        if self.convert_with_ffmpeg(&source, &converted) {
+            return Ok(converted);
+        }
+        Ok(source)
     }
 }

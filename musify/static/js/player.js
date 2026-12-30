@@ -2,7 +2,7 @@
 // lyrics, radio and the music-video switch. Mirrors musify/player.py.
 
 import {
-  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI, isDisliked,
+  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI, isDisliked, isDislikedPlaylistSource,
   accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents, openModal, cleanTitle,
 } from './core.js';
 import {
@@ -13,6 +13,13 @@ import { HISTORY_WINDOW, pickHistorySeeds, buildHistoryQueue } from './history-c
 
 const audio = els.audio;
 const p = state.player;
+// Songs the user explicitly chose (a selected row, Play now, Play next or Add to
+// queue) can play even when they are in Disliked Songs. Automatic queues still
+// skip disliked tracks.
+const explicitDislikedIds = new Set();
+function canPlayQueuedTrack(track) {
+  return !!track && (!isDisliked(track.id) || isDislikedPlaylistSource(p.source) || explicitDislikedIds.has(track.id));
+}
 let persistTimer = null;
 let jamPlayAttemptAt = 0;
 let jamLocalActionAt = 0;
@@ -244,19 +251,19 @@ function buildOrder() {
 function nextIndexFor(auto = false) {
   if (!p.queue.length || p.index < 0) return [null, false];
   const curTrack = p.queue[p.index];
-  if (auto && p.repeat === 'one' && curTrack && !isDisliked(curTrack.id)) return [p.index, true];
+  if (auto && p.repeat === 'one' && canPlayQueuedTrack(curTrack)) return [p.index, true];
   const pos = p.order.indexOf(p.index);
   if (pos >= 0) {
     for (let i = pos + 1; i < p.order.length; i += 1) {
       const index = p.order[i];
       const track = p.queue[index];
-      if (track && !isDisliked(track.id)) return [index, false];
+      if (canPlayQueuedTrack(track)) return [index, false];
     }
     if (p.repeat === 'all') {
       for (let i = 0; i <= pos && i < p.order.length; i += 1) {
         const index = p.order[i];
         const track = p.queue[index];
-        if (track && !isDisliked(track.id)) return [index, false];
+        if (canPlayQueuedTrack(track)) return [index, false];
       }
     }
   }
@@ -279,6 +286,7 @@ export function restorePlayer(saved) {
   state.np.radio = null;
   state.np.radioLoading = false;
   resetHistoryContinuation();
+  explicitDislikedIds.clear();
   if (!saved || typeof saved !== 'object') {
     p.queue = []; p.index = -1; p.order = []; p.shuffle = false; p.repeat = 'off';
     p.source = null; p.currentTime = 0; p.position = 0; p.duration = 0;
@@ -302,6 +310,10 @@ export function restorePlayer(saved) {
   p.shuffle = !!saved.shuffle;
   p.repeat = ['off', 'all', 'one'].includes(saved.repeat) ? saved.repeat : 'off';
   p.source = saved.source && typeof saved.source === 'object' ? saved.source : null;
+  // A saved queue keeps only the disliked songs the user chose by hand.
+  if (!isDislikedPlaylistSource(p.source)) {
+    for (const track of tracks) if (track && isDisliked(track.id)) explicitDislikedIds.add(track.id);
+  }
   const volume = typeof saved.volume === 'number' ? saved.volume : 0.8;
   p.volume = Math.max(0, Math.min(1, volume));
   p.muted = false;
@@ -377,7 +389,7 @@ function attemptPlay(silent = false) {
 function startAudio(index, startAt = 0, isRetry = false, autoplay = true, localIntent = true) {
   if (index < 0 || index >= p.queue.length) return;
   const requested = p.queue[index];
-  if (requested && isDisliked(requested.id)) {
+  if (requested && !canPlayQueuedTrack(requested)) {
     p.index = index;
     const [target] = nextIndexFor(false);
     if (target != null) { startAudio(target, 0, false, autoplay, localIntent); return; }
@@ -887,7 +899,7 @@ export function prevTrack() {
     for (let i = pos - 1; i >= 0; i -= 1) {
       const index = p.order[i];
       const track = p.queue[index];
-      if (track && !isDisliked(track.id)) { target = index; break; }
+      if (canPlayQueuedTrack(track)) { target = index; break; }
     }
   }
   if (target === null && p.repeat === 'all' && p.order.length) {
@@ -895,7 +907,7 @@ export function prevTrack() {
       if (i === pos) continue;
       const index = p.order[i];
       const track = p.queue[index];
-      if (track && !isDisliked(track.id)) { target = index; break; }
+      if (canPlayQueuedTrack(track)) { target = index; break; }
     }
   }
   if (target === null) target = p.index;
@@ -1004,13 +1016,18 @@ export function toggleMute() {
 // ── Queue commands ──────────────────────────────────────────────────────────
 export async function playQueue(tracks, startIndex = 0, source = null, { shuffle = null, autoplay = true } = {}) {
   const raw = (tracks || []).filter((track) => track && track.id).map(rememberTrack);
-  const clean = raw.filter((track) => !isDisliked(track.id));
+  const rawStart = Math.max(0, Math.min(raw.length - 1, Number(startIndex) || 0));
+  const selected = raw[rawStart];
+  const allowDisliked = isDislikedPlaylistSource(source);
+  explicitDislikedIds.clear();
+  // Keep the song the user picked, even if it is disliked. Other disliked songs
+  // stay out of the queue unless this is the Disliked Songs playlist.
+  const clean = allowDisliked ? raw : raw.filter((track) => !isDisliked(track.id) || (selected && track.id === selected.id));
   if (!clean.length) {
     toast(raw.length ? 'All songs here are in Disliked Songs. Remove the dislike to play them.' : 'No playable songs here.');
     return false;
   }
-  const rawStart = Math.max(0, Math.min(raw.length - 1, Number(startIndex) || 0));
-  const selected = raw[rawStart];
+  if (selected && isDisliked(selected.id)) explicitDislikedIds.add(selected.id);
   let start = Math.min(rawStart, clean.length - 1);
   if (selected) {
     const at = clean.findIndex((track) => track.id === selected.id);
@@ -1079,11 +1096,8 @@ export async function playAtIndex(index) {
 
 export async function addToQueue(track, nextUp = false) {
   if (!track || !track.id) return;
-  if (isDisliked(track.id)) {
-    toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill');
-    return;
-  }
   rememberTrack(track);
+  if (isDisliked(track.id)) explicitDislikedIds.add(track.id);
   if (state.jam.active) {
     const body = { track };
     const jam = state.jam.state;
@@ -1133,7 +1147,8 @@ export async function removeQueueIndex(index) {
   }
   const wasCurrent = index === p.index;
   const wasPlaying = p.playing;
-  p.queue.splice(index, 1);
+  const [removedTrack] = p.queue.splice(index, 1);
+  if (removedTrack) explicitDislikedIds.delete(removedTrack.id);
   const newOrder = [];
   let newIndex = p.index;
   for (const old of p.order) {
@@ -1146,6 +1161,7 @@ export async function removeQueueIndex(index) {
   if (!p.queue.length) {
     p.index = -1; p.order = []; p.source = null; p.loadedId = null; p.playing = false; p.loading = false;
     p.currentTime = 0; p.duration = 0;
+    explicitDislikedIds.clear();
     audio.pause(); audio.removeAttribute('src'); audio.load();
     updatePlayerUI(); refreshLikeUI(); updateCurrentRows(); renderNpTab(); updateNp(); persistStateNow();
     return;
@@ -1187,6 +1203,7 @@ export async function clearQueue() {
   resetHistoryContinuation();
   p.queue = []; p.index = -1; p.order = []; p.source = null; p.loadedId = null;
   p.playing = false; p.loading = false; p.currentTime = 0; p.duration = 0;
+  explicitDislikedIds.clear();
   state.np.radio = null;
   audio.pause(); audio.removeAttribute('src'); audio.load();
   updatePlayerUI(); refreshLikeUI(); updateCurrentRows(); updateNp(); renderNpTab(); persistStateNow();
@@ -1692,7 +1709,6 @@ export function renderNpTab() {
 export async function startRadio(seed = null) {
   const source = seed || currentTrack();
   if (!source) { toast('Play a song first to start a radio.', '', 'radio'); return; }
-  if (isDisliked(source.id)) { toast('This song is in Disliked Songs. Remove the dislike first.', 'error', 'thumb-down-fill'); return; }
   if (state.np.radioLoading) return;
   state.np.radioLoading = true;
   if (state.np.open && state.np.tab === 'radio') renderNpTab();

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="ApiTask" extends="Task">
+    <interface>
+        <field id="tag" type="string" />
+        <field id="method" type="string" value="GET" />
+        <field id="url" type="string" />
+        <field id="body" type="string" />
+        <field id="sessionToken" type="string" />
+        <field id="timeoutSeconds" type="integer" value="30" />
+        <field id="statusCode" type="integer" value="0" />
+        <field id="responseText" type="string" />
+        <field id="responseHeaders" type="string" />
+        <field id="errorMessage" type="string" />
+        <field id="done" type="boolean" value="false" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/ApiTask.brs" />
+</component>

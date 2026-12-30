@@ -637,6 +637,7 @@ a.card-sub:hover { color: #ddd; text-decoration: underline; }
   .main { border-radius: 0; background-image: linear-gradient(180deg, var(--hero-color, #23363b) 0px, rgba(18,18,18,0) 300px); }
   .topbar { height: calc(56px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 16px 0; background: rgba(0,0,0,.28); }
   .mobile-brand { display: inline-flex; }
+  .topbar .js-devices { width: 34px; height: 34px; background: rgba(255,255,255,.1); color: #fff; }
   .profile-btn { padding: 3px; background: rgba(255,255,255,.1); }
   .profile-name, .profile-caret { display: none; }
   .page { padding: 8px 16px 34px; }

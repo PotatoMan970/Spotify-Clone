@@ -1,0 +1,10 @@
+title=Musify
+subtitle=Your music on the big screen
+major_version=1
+minor_version=0
+build_version=0
+version=1.0.0
+ui_resolutions=hd
+resolution=HD
+pause_aware=1
+website=https://github.com/PotatoMan970/Spotify-Clone

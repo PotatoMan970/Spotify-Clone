@@ -26,7 +26,7 @@ export const state = {
   ready: false,
   offline: false,
   offlinePlayerDirty: false,
-  version: '1.0.6',
+  version: '1.0.8',
   account: null,
   accounts: [],
   library: null,
@@ -439,6 +439,7 @@ export function currentTrack() {
 // ── Library indexes and shared button states ────────────────────────────────
 export function isLiked(id) { return !!id && state.likedIds.has(id); }
 export function isDisliked(id) { return !!id && state.dislikedIds.has(id); }
+export function isDislikedPlaylistSource(source) { return !!source && source.id === 'disliked-songs'; }
 export function isAlbumSaved(id) { return !!id && state.savedAlbumIds.has(id); }
 export function isArtistFollowed(id) { return !!id && state.followedArtistIds.has(id); }
 

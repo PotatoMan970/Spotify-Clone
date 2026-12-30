@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.6";
+pub const VERSION: &str = "1.0.8";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -827,9 +827,13 @@ fn audio_mime(path: &Path) -> &'static str {
     "audio/mp4"
 }
 
-fn serve_stream(state: &AppState, video_id: &str, range_header: &str) -> Result<Response, AppError> {
+fn serve_stream(state: &AppState, video_id: &str, range_header: &str, want_m4a: bool) -> Result<Response, AppError> {
     let video_id = valid_video_id(video_id)?;
-    let path = state.catalogue.audio_path(&video_id)?;
+    let path = if want_m4a {
+        state.catalogue.roku_audio_path(&video_id)?
+    } else {
+        state.catalogue.audio_path(&video_id)?
+    };
     let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let mime = audio_mime(&path);
     let mut status = 200u16;
@@ -1135,7 +1139,7 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
     }
 
     if head == "stream" && (method == "GET" || method == "HEAD") && parts.len() == 3 {
-        return serve_stream(state, &parts[2], req.header("range"));
+        return serve_stream(state, &parts[2], req.header("range"), req.q("format") == "m4a");
     }
 
     if head == "library" {
