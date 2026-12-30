@@ -26,7 +26,7 @@ export const state = {
   ready: false,
   offline: false,
   offlinePlayerDirty: false,
-  version: '1.0.10',
+  version: '1.0.11',
   account: null,
   accounts: [],
   library: null,
@@ -265,8 +265,13 @@ export function refreshAccountUI() {
   if (button) button.querySelectorAll('.profile-name').forEach((node) => { node.textContent = account.name; });
 }
 
+// One random id per open page. The server uses it to skip sending a page its
+// own library change back, so a device does not refetch work it just did.
+const pageClientId = `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+export function clientId() { return pageClientId; }
+
 export function jamApiFetch(path, { method = 'GET', body, signal, keepalive = false } = {}) {
-  const extra = {};
+  const extra = { 'X-Musify-Client': pageClientId };
   if (state.jam && state.jam.token) extra['X-Jam-Token'] = state.jam.token;
   const options = { method, signal, keepalive, headers: accountHeaders(extra) };
   if (body !== undefined) {
@@ -277,9 +282,10 @@ export function jamApiFetch(path, { method = 'GET', body, signal, keepalive = fa
 }
 
 export async function apiFetch(path, { method = 'GET', body, signal, keepalive = false } = {}) {
-  const options = { method, signal, keepalive, headers: accountHeaders() };
+  const extra = { 'X-Musify-Client': pageClientId };
+  const options = { method, signal, keepalive, headers: accountHeaders(extra) };
   if (body !== undefined) {
-    options.headers = accountHeaders({ 'Content-Type': 'application/json' });
+    options.headers = accountHeaders({ ...extra, 'Content-Type': 'application/json' });
     options.body = JSON.stringify(body);
   }
   return sendFetch(path, options);
@@ -744,6 +750,64 @@ export function resumeLibraryOps() {
   for (const op of ops) lib = applyLibraryChange(lib, op.change);
   setLibrary(lib);
   scheduleLibraryFlush();
+}
+
+// ── Live library sync from other devices ────────────────────────────────────
+// Each signed-in page keeps a server-sent-event connection open. When another
+// device changes the library, the server sends an event at once, this page
+// loads the new library, and the open page updates without a reload.
+let libraryEvents = null;
+let librarySyncBusy = false;
+let librarySyncAgain = false;
+let librarySyncReturnTimer = null;
+
+async function refreshLibraryFromServer() {
+  if (!state.account || !state.ready || state.offline) return;
+  // Do not read the library in the middle of sending this device's own queued
+  // changes, or a change could be applied twice.
+  if (libraryFlushing) {
+    clearTimeout(librarySyncReturnTimer);
+    librarySyncReturnTimer = setTimeout(() => { refreshLibraryFromServer(); }, 120);
+    return;
+  }
+  if (librarySyncBusy) { librarySyncAgain = true; return; }
+  librarySyncBusy = true;
+  try {
+    const fresh = await apiFetch('/api/library');
+    if (!state.account || !state.ready || state.offline) return;
+    let lib = fresh;
+    for (const op of loadPendingOps()) lib = applyLibraryChange(lib, op.change);
+    if (JSON.stringify(lib) === JSON.stringify(state.library)) return;
+    setLibrary(lib);
+  } catch { /* The next event or reconnect tries again. */ }
+  finally {
+    librarySyncBusy = false;
+    if (librarySyncAgain) { librarySyncAgain = false; refreshLibraryFromServer(); }
+  }
+}
+
+export function syncLibraryNow() { refreshLibraryFromServer(); }
+
+export function stopLibrarySync() {
+  clearTimeout(librarySyncReturnTimer);
+  librarySyncReturnTimer = null;
+  if (libraryEvents) {
+    try { libraryEvents.close(); } catch { /* ignore */ }
+    libraryEvents = null;
+  }
+}
+
+export function startLibrarySync() {
+  stopLibrarySync();
+  if (typeof EventSource === 'undefined' || !state.account) return;
+  const accountId = state.account.id;
+  const source = new EventSource(`/api/library/events?client=${encodeURIComponent(pageClientId)}`);
+  libraryEvents = source;
+  source.addEventListener('library', () => { refreshLibraryFromServer(); });
+  source.onerror = () => {
+    // EventSource reconnects by itself. Stop it if the account changed.
+    if (!state.account || state.account.id !== accountId) stopLibrarySync();
+  };
 }
 
 export function refreshLikeUI() {

@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.10";
+pub const VERSION: &str = "1.0.11";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -26,6 +26,26 @@ pub struct AppState {
     pub catalogue: Catalogue,
     pub static_dir: PathBuf,
     pub remote: RemoteHub,
+    pub library_updates: Mutex<BTreeMap<String, LibraryUpdate>>,
+    pub library_wake: Condvar,
+}
+
+#[derive(Clone)]
+pub struct LibraryUpdate {
+    pub version: u64,
+    pub origin: String,
+}
+
+// Tell every signed-in device that this account's library changed. The origin
+// is the browser tab that made the change, so it does not refetch its own work.
+fn mark_library_changed(state: &AppState, account_id: &str, req: &Request) {
+    let origin = req.header("x-musify-client").trim().to_string();
+    if let Ok(mut updates) = state.library_updates.lock() {
+        let entry = updates.entry(account_id.to_string()).or_insert_with(|| LibraryUpdate { version: 0, origin: String::new() });
+        entry.version += 1;
+        entry.origin = origin;
+    }
+    state.library_wake.notify_all();
 }
 
 const REMOTE_ACTIVE_TTL: Duration = Duration::from_secs(6);
@@ -1162,9 +1182,11 @@ fn handle_api(state: &AppState, req: &Request) -> Result<Response, AppError> {
             let body = body_object(req)?;
             let query = text_field(&body, "query");
             let searches = backend.add_recent_search(&account_id, &query)?;
+            mark_library_changed(state, &account_id, req);
             return Ok(Response::json(200, &obj(vec![("recentSearches", crate::json::arr(searches.into_iter().map(s).collect()))])));
         }
         backend.clear_recent_searches(&account_id)?;
+        mark_library_changed(state, &account_id, req);
         return Ok(Response::json(200, &obj(vec![("recentSearches", crate::json::arr(vec![]))])));
     }
 
@@ -1507,27 +1529,32 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
             "like" => {
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
                 let (library, liked) = backend.toggle_like(&account_id, track, request_bool(&body, "liked"), request_client_time(&body))?;
+                mark_library_changed(state, &account_id, req);
                 return Ok(Response::json(200, &obj(vec![("library", library), ("liked", b(liked))])));
             }
             "dislike" => {
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
                 let (library, disliked) = backend.toggle_dislike(&account_id, track, request_bool(&body, "disliked"), request_client_time(&body))?;
+                mark_library_changed(state, &account_id, req);
                 return Ok(Response::json(200, &obj(vec![("library", library), ("disliked", b(disliked))])));
             }
             "albums" => {
                 let album = body.get("album").ok_or_else(|| AppError::bad_request("album must be an object"))?;
                 let (library, saved) = backend.toggle_album(&account_id, album, request_bool(&body, "saved"), request_client_time(&body))?;
+                mark_library_changed(state, &account_id, req);
                 return Ok(Response::json(200, &obj(vec![("library", library), ("saved", b(saved))])));
             }
             "artists" => {
                 let artist = body.get("artist").ok_or_else(|| AppError::bad_request("artist must be an object"))?;
                 let (library, saved) = backend.toggle_artist(&account_id, artist, request_bool(&body, "saved"), request_client_time(&body))?;
+                mark_library_changed(state, &account_id, req);
                 return Ok(Response::json(200, &obj(vec![("library", library), ("saved", b(saved))])));
             }
             "recent" => {
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
                 let context = body.get("context");
                 backend.add_recent(&account_id, track, context)?;
+                mark_library_changed(state, &account_id, req);
                 let snapshot = backend.load_state(&account_id);
                 return Ok(Response::json(200, &obj(vec![
                     ("recent", snapshot.get("recent").cloned().unwrap_or_else(|| crate::json::arr(vec![]))),
@@ -1541,6 +1568,7 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                 let client_id = body.get("id").and_then(|value| value.as_str());
                 let playlist = backend.create_playlist(&account_id, &name, &description, track, client_id, request_client_time(&body))?;
                 let library = backend.library_snapshot(&account_id);
+                mark_library_changed(state, &account_id, req);
                 return Ok(Response::json(201, &obj(vec![("playlist", playlist), ("library", library)])));
             }
             _ => return Err(AppError::not_found("not found")),
@@ -1554,12 +1582,14 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
             let description = body.get("description").and_then(|value| value.as_str());
             let playlist = backend.update_playlist(&account_id, &playlist_id, name, description, request_client_time(&body))?;
             let library = backend.library_snapshot(&account_id);
+            mark_library_changed(state, &account_id, req);
             return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
         }
         if parts.len() == 4 && method == "DELETE" {
             let body = body_object(req)?;
             backend.delete_playlist(&account_id, &playlist_id, request_client_time(&body))?;
             let library = backend.library_snapshot(&account_id);
+            mark_library_changed(state, &account_id, req);
             return Ok(Response::json(200, &obj(vec![("library", library)])));
         }
         if parts.len() == 5 && method == "POST" {
@@ -1571,6 +1601,7 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                     let position = body.get("position").and_then(|value| value.as_i64_loose());
                     let playlist = backend.add_to_playlist(&account_id, &playlist_id, track, position, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
+                    mark_library_changed(state, &account_id, req);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }
                 "remove" => {
@@ -1584,6 +1615,7 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                     let index = body.get("index").and_then(|value| value.as_i64_loose());
                     let playlist = backend.remove_from_playlist(&account_id, &playlist_id, &video_id, index, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
+                    mark_library_changed(state, &account_id, req);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }
                 "reorder" => {
@@ -1591,6 +1623,7 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                     let to = body.get("to").and_then(|value| value.as_i64_loose()).ok_or_else(|| AppError::bad_request("to is required"))?;
                     let playlist = backend.reorder_playlist(&account_id, &playlist_id, from, to, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
+                    mark_library_changed(state, &account_id, req);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }
                 _ => return Err(AppError::not_found("not found")),
@@ -1598,6 +1631,69 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
         }
     }
     Err(AppError::not_found("not found"))
+}
+
+fn current_library_version(state: &AppState, account_id: &str) -> u64 {
+    state.library_updates.lock().ok().and_then(|guard| guard.get(account_id).map(|item| item.version)).unwrap_or(0)
+}
+
+// Server-sent events: each signed-in device keeps one open connection and gets
+// a "library" event at once when another device changes the account library.
+fn handle_library_events(state: &AppState, stream: &mut TcpStream, req: &Request) {
+    let account_id = {
+        let mut backend = match state.backend.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                write_response(stream, &Response::error(500, "data lock failed"), false);
+                return;
+            }
+        };
+        match library_account(&mut backend, req) {
+            Ok(id) => id,
+            Err(error) => {
+                write_response(stream, &Response::error(error.status, &error.message), false);
+                return;
+            }
+        }
+    };
+    let client = req.q("client").to_string();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() { return; }
+    let mut last = current_library_version(state, &account_id);
+    let initial = format!("retry: 1000\nevent: library\ndata: {{\"version\":{}}}\n\n", last);
+    if stream.write_all(initial.as_bytes()).is_err() || stream.flush().is_err() { return; }
+    let mut heartbeat = Instant::now();
+    loop {
+        let guard = match state.library_updates.lock() {
+            Ok(guard) => guard,
+            Err(_) => break,
+        };
+        let update = guard.get(&account_id).cloned();
+        let current = update.as_ref().map(|item| item.version).unwrap_or(0);
+        if current != last {
+            let origin = update.as_ref().map(|item| item.origin.as_str()).unwrap_or("");
+            last = current;
+            drop(guard);
+            if !client.is_empty() && origin == client {
+                continue;
+            }
+            let payload = format!("event: library\ndata: {{\"version\":{}}}\n\n", last);
+            if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() { break; }
+            heartbeat = Instant::now();
+            continue;
+        }
+        let elapsed = heartbeat.elapsed();
+        let wait = if elapsed >= Duration::from_secs(15) { Duration::from_millis(50) } else { Duration::from_secs(15) - elapsed };
+        let (next_guard, timeout) = match state.library_wake.wait_timeout(guard, wait) {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        drop(next_guard);
+        if timeout.timed_out() && heartbeat.elapsed() >= Duration::from_secs(15) {
+            if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() { break; }
+            heartbeat = Instant::now();
+        }
+    }
 }
 
 fn handle_request(state: &AppState, req: &Request) -> Response {
@@ -1632,6 +1728,10 @@ fn handle_connection(state: Arc<AppState>, mut stream: TcpStream) {
         }
     };
     let is_head = request.is_head();
+    if request.method == "GET" && request.path == "/api/library/events" {
+        handle_library_events(&state, &mut stream, &request);
+        return;
+    }
     let response = handle_request(&state, &request);
     write_response(&mut stream, &response, is_head);
 }
@@ -1644,6 +1744,8 @@ pub fn serve(host: &str, port: u16, static_dir: PathBuf, data_dir: PathBuf) -> R
         catalogue: Catalogue::new(&data_dir),
         static_dir,
         remote: RemoteHub::new(),
+        library_updates: Mutex::new(BTreeMap::new()),
+        library_wake: Condvar::new(),
     });
     let listener = TcpListener::bind((host, port)).map_err(|err| format!("could not bind {}:{}: {}", host, port, err))?;
     println!("Musify {} listening on http://{}:{}", VERSION, host, port);

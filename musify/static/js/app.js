@@ -7,7 +7,7 @@ import {
   onLibraryChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
   rememberItem, artContents, subtitleFor, typeLabel, hrefFor, navigate, saveRecentSearch,
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
-  renderSidebar, saveLibrarySort, resumeLibraryOps,
+  renderSidebar, saveLibrarySort, resumeLibraryOps, startLibrarySync, stopLibrarySync, syncLibraryNow,
 } from './core.js';
 import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
@@ -333,6 +333,7 @@ function playLiked() {
 let authSubmitting = false;
 
 function clearAccountClientState() {
+  stopLibrarySync();
   state.ready = false;
   clearTimers();
   state.search.seq += 1;
@@ -398,6 +399,7 @@ async function startSignedIn(account) {
   state.offlinePlayerDirty = false;
   setOfflineUI(false);
   resumeLibraryOps();
+  startLibrarySync();
   await saveOfflineSnapshot({ account, library: state.library, player: capturePlayerSnapshot(), home: state.home });
   startRemoteBridge();
   await restoreSavedJam();
@@ -446,6 +448,7 @@ async function reconnectAndSync(account) {
     state.ready = true;
     setOfflineUI(false);
     resumeLibraryOps();
+    startLibrarySync();
     if (state.player.playing) {
       // Live local playback is the newest state; send it to the server.
       state.offlinePlayerDirty = true;
@@ -977,6 +980,7 @@ function bindEvents() {
     closeNp();
     closeVideo();
     state.ready = false;
+    stopLibrarySync();
     showAuthGate('login', { notice: 'Your session ended. Sign in again.' });
   });
 
@@ -1215,7 +1219,11 @@ function bindEvents() {
   });
 
   window.addEventListener('hashchange', () => { renderRoute(); });
-  window.addEventListener('focus', () => { /* keep playing; nothing to do */ });
+  // Catch changes missed while the phone or tab was asleep.
+  window.addEventListener('focus', () => { if (state.ready && state.account && !state.offline) syncLibraryNow(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.ready && state.account && !state.offline) syncLibraryNow();
+  });
 }
 
 // ── Library change reactions ────────────────────────────────────────────────
