@@ -5,7 +5,7 @@ import {
   $, $$, els, state, icon, setUse, esc, fmtTime, fmtTotal, fmtDate, plural, heroColor, setHero,
   typeLabel, subtitleFor, hrefFor, apiFetch, toast, entityCache, detailCache, rememberTrack,
   rememberItem, ensureEntity, registerContext, trackForId, findLocalPlaylist, isLiked, isDisliked,
-  isAlbumSaved, isArtistFollowed, setLibrary, refreshLikeUI, refreshSaveUI, artContents,
+  isAlbumSaved, isArtistFollowed, setLibrary, enqueueLibraryChange, refreshLikeUI, refreshSaveUI, artContents,
   skeletonCardsHTML, skeletonRowsHTML, detailSkeletonHTML, emptyStateHTML, noticeHTML,
   openMenu, openModal, closeModal, openConfirm, navigate, saveRecentSearch, contexts,
   sortPlaylists, sortSelectHTML,
@@ -1025,13 +1025,9 @@ export async function handleRowPlay(ctxKey, index, trackId) {
 export async function toggleLikeById(id) {
   const track = trackForId(id);
   if (!track) { toast('This song is not available right now.', 'error'); return; }
-  try {
-    const data = await apiFetch('/api/library/like', { method: 'POST', body: { track } });
-    setLibrary(data.library);
-    toast(data.liked ? 'Added to Liked Songs' : 'Removed from Liked Songs', '', data.liked ? 'heart-fill' : 'heart', 1700);
-  } catch (error) {
-    toast(error.message || 'Could not update Liked Songs.', 'error');
-  }
+  const active = !isLiked(id);
+  enqueueLibraryChange({ kind: 'like', track, active });
+  toast(active ? 'Added to Liked Songs' : 'Removed from Liked Songs', '', active ? 'heart-fill' : 'heart', 1700);
 }
 
 export async function toggleLikeCurrent() {
@@ -1043,19 +1039,15 @@ export async function toggleLikeCurrent() {
 export async function toggleDislikeById(id) {
   const track = trackForId(id) || ensureEntity('track', id);
   if (!track) { toast('This song is not available right now.', 'error'); return; }
-  try {
-    const data = await apiFetch('/api/library/dislike', { method: 'POST', body: { track } });
-    setLibrary(data.library);
-    if (data.disliked) {
-      toast('Added to Disliked Songs. Musify will skip it.', '', 'thumb-down-fill', 1900);
-      const player = state.player;
-      const current = player.index >= 0 ? player.queue[player.index] : null;
-      if (current && current.id === id) skipDislikedCurrent();
-    } else {
-      toast('Removed from Disliked Songs', '', 'thumb-down', 1700);
-    }
-  } catch (error) {
-    toast(error.message || 'Could not update Disliked Songs.', 'error');
+  const active = !isDisliked(id);
+  enqueueLibraryChange({ kind: 'dislike', track, active });
+  if (active) {
+    toast('Added to Disliked Songs. Musify will skip it.', '', 'thumb-down-fill', 1900);
+    const player = state.player;
+    const current = player.index >= 0 ? player.queue[player.index] : null;
+    if (current && current.id === id) skipDislikedCurrent();
+  } else {
+    toast('Removed from Disliked Songs', '', 'thumb-down', 1700);
   }
 }
 
@@ -1068,25 +1060,17 @@ export async function toggleDislikeCurrent() {
 export async function toggleSaveAlbumById(id, override = null) {
   const album = override || ensureEntity('album', id) || (state.library.savedAlbums || []).find((item) => item.id === id) || (state.detail && state.detail.id === id ? state.detail : null);
   if (!album) { toast('Album details are not ready yet.', 'error'); return; }
-  try {
-    const data = await apiFetch('/api/library/albums', { method: 'POST', body: { album } });
-    setLibrary(data.library);
-    toast(data.saved ? 'Saved album to Your Library' : 'Removed album from Your Library', '', data.saved ? 'check' : 'plus', 1800);
-  } catch (error) {
-    toast(error.message || 'Could not update saved albums.', 'error');
-  }
+  const active = !isAlbumSaved(id);
+  enqueueLibraryChange({ kind: 'album', album, active });
+  toast(active ? 'Saved album to Your Library' : 'Removed album from Your Library', '', active ? 'check' : 'plus', 1800);
 }
 
 export async function toggleFollowArtistById(id, override = null) {
   const artist = override || ensureEntity('artist', id) || (state.library.savedArtists || []).find((item) => item.id === id) || (state.detail && state.detail.id === id ? state.detail : null);
   if (!artist) { toast('Artist details are not ready yet.', 'error'); return; }
-  try {
-    const data = await apiFetch('/api/library/artists', { method: 'POST', body: { artist } });
-    setLibrary(data.library);
-    toast(data.saved ? 'Following artist' : 'Unfollowed artist', '', data.saved ? 'check' : 'user', 1800);
-  } catch (error) {
-    toast(error.message || 'Could not update followed artists.', 'error');
-  }
+  const active = !isArtistFollowed(id);
+  enqueueLibraryChange({ kind: 'artist', artist, active });
+  toast(active ? 'Following artist' : 'Unfollowed artist', '', active ? 'check' : 'user', 1800);
 }
 
 export async function playCard(type, id, button = null) {
@@ -1437,15 +1421,19 @@ export function openAddToPlaylist(track) {
 }
 
 export async function addTrackToPlaylist(playlistId, track) {
-  try {
-    const data = await apiFetch(`/api/library/playlists/${encodeURIComponent(playlistId)}/tracks`, { method: 'POST', body: { track } });
-    const name = (data.playlist && (data.playlist.title || data.playlist.name)) || 'playlist';
-    closeModal();
-    setLibrary(data.library);
-    toast(`Added to ${name}`, '', 'check');
-  } catch (error) {
-    toast(error.message || 'Could not add the song to that playlist.', 'error');
-  }
+  if (!track) return;
+  const playlist = findLocalPlaylist(playlistId);
+  const name = (playlist && (playlist.title || playlist.name)) || 'playlist';
+  closeModal();
+  enqueueLibraryChange({ kind: 'playlist-add-track', playlistId, track });
+  toast(`Added to ${name}`, '', 'check');
+}
+
+function newLocalPlaylistId() {
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return `local-${Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')}`;
 }
 
 export function openPlaylistEditor({ mode = 'create', playlist = null, track = null } = {}) {
@@ -1483,22 +1471,19 @@ export async function savePlaylistForm(form) {
     return;
   }
   const description = (descInput && descInput.value.trim()) || '';
+  const track = state.modal.track || null;
   state.modal.submitting = true;
   try {
-    let data;
     if (mode === 'edit') {
-      data = await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, { method: 'PUT', body: { name, description } });
+      closeModal();
+      enqueueLibraryChange({ kind: 'playlist-update', playlistId: id, name, description });
+      toast('Playlist updated', '', 'check');
     } else {
-      data = await apiFetch('/api/library/playlists', { method: 'POST', body: { name, description, track: state.modal.track || undefined } });
+      const playlistId = newLocalPlaylistId();
+      closeModal();
+      enqueueLibraryChange({ kind: 'playlist-create', playlist: { id: playlistId, title: name, name, description }, track });
+      toast(`Created "${name}"`, '', 'check');
     }
-    closeModal();
-    setLibrary(data.library);
-    toast(mode === 'edit' ? 'Playlist updated' : `Created "${name}"`, '', 'check');
-    if (mode === 'create' && state.route.name !== 'local') {
-      // Keep the user where they are; the new playlist is in the sidebar and library.
-    }
-  } catch (error) {
-    toast(error.message || 'Could not save the playlist.', 'error');
   } finally {
     state.modal.submitting = false;
   }
@@ -1528,10 +1513,9 @@ export function confirmDeletePlaylist(playlist) {
     message: `"${title}" and its track list will be removed from your library. This cannot be undone.`,
     confirmLabel: 'Delete playlist', danger: true,
     onConfirm: async () => {
-      const data = await apiFetch(`/api/library/playlists/${encodeURIComponent(playlist.id)}`, { method: 'DELETE' });
       const wasOpen = state.route.name === 'local' && state.route.id === playlist.id;
       closeModal();
-      setLibrary(data.library);
+      enqueueLibraryChange({ kind: 'playlist-delete', playlistId: playlist.id });
       if (wasOpen) navigate('/library');
       toast('Playlist deleted', '', 'trash');
     },

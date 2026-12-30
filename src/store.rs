@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{
     base64url_encode, hash_password, hex_encode, now_iso, now_unix, parse_iso, random_bytes, sha256,
@@ -8,7 +9,7 @@ use crate::crypto::{
 };
 use crate::error::AppError;
 use crate::json::{arr, b, n, obj, parse, s, Value};
-use crate::models::{clean_display_name, track_from_local};
+use crate::models::{clean_display_name, track_from_local, valid_id};
 
 const MAX_ACCOUNTS: usize = 20;
 const MAX_RECENT: usize = 50;
@@ -65,6 +66,7 @@ fn default_state() -> Value {
         ("savedArtists", arr(vec![])),
         ("recent", arr(vec![])),
         ("recentSearches", arr(vec![])),
+        ("syncClocks", obj(vec![])),
         ("player", default_player()),
     ])
 }
@@ -78,6 +80,9 @@ fn ensure_state(raw: Option<Value>) -> Value {
         if !matches!(state.get(key), Some(Value::Arr(_))) {
             state.set(key, arr(vec![]));
         }
+    }
+    if !matches!(state.get("syncClocks"), Some(Value::Obj(_))) {
+        state.set("syncClocks", obj(vec![]));
     }
     if !matches!(state.get("player"), Some(Value::Obj(_))) {
         state.set("player", default_player());
@@ -160,6 +165,48 @@ fn text_value(value: Option<&Value>) -> String {
         }
         _ => String::new(),
     }
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as f64).unwrap_or(0.0)
+}
+
+fn clock_get(state: &Value, key: &str) -> f64 {
+    state.get("syncClocks").and_then(|value| value.get(key)).and_then(|value| value.as_f64_loose()).unwrap_or(0.0)
+}
+
+fn clock_set(state: &mut Value, key: &str, value: f64) {
+    if !matches!(state.get("syncClocks"), Some(Value::Obj(_))) {
+        state.set("syncClocks", obj(vec![]));
+    }
+    if let Some(Value::Obj(map)) = state.get_mut("syncClocks") {
+        map.insert(key.to_string(), n(value));
+    }
+}
+
+// A device sends the time of its change. The newest change for each item wins;
+// a retry or an older device change does not overwrite a newer one.
+fn is_stale(state: &Value, key: &str, client_time: Option<f64>) -> bool {
+    match client_time {
+        Some(value) => {
+            let current = clock_get(state, key);
+            current > 0.0 && value <= current
+        }
+        None => false,
+    }
+}
+
+fn stamp_clock(state: &mut Value, key: &str, client_time: Option<f64>) {
+    let value = client_time.unwrap_or_else(now_ms);
+    if value > clock_get(state, key) {
+        clock_set(state, key, value);
+    }
+}
+
+fn has_track(state: &Value, bucket: &str, id: &str) -> bool {
+    state.get(bucket).and_then(|value| value.as_arr()).map(|items| {
+        items.iter().any(|item| item.get("id").and_then(|v| v.as_str()) == Some(id))
+    }).unwrap_or(false)
 }
 
 pub struct Backend {
@@ -595,57 +642,75 @@ impl Backend {
         self.load_state(account_id)
     }
 
-    pub fn toggle_like(&mut self, account_id: &str, raw_track: &Value) -> Result<(Value, bool), AppError> {
+    pub fn toggle_like(&mut self, account_id: &str, raw_track: &Value, desired: Option<bool>, client_time: Option<f64>) -> Result<(Value, bool), AppError> {
         let track = track_from_local(raw_track)?;
         let id = track.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut state = self.load_state(account_id);
-        let mut active = false;
-        if let Some(liked) = state.get_mut("liked").and_then(|v| v.as_arr_mut()) {
-            if let Some(index) = liked.iter().position(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                liked.remove(index);
-            } else {
-                let mut item = track;
-                item.set("addedAt", s(now_iso()));
-                liked.insert(0, item);
-                active = true;
-            }
+        let key = format!("track:{}", id);
+        if is_stale(&state, &key, client_time) {
+            let active = has_track(&state, "liked", &id);
+            return Ok((state, active));
         }
-        if active {
-            if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
-                disliked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-            }
-        }
-        sync_disliked_playlist(&mut state);
-        self.save_state(account_id, &state)?;
-        Ok((state, active))
-    }
-
-    pub fn toggle_dislike(&mut self, account_id: &str, raw_track: &Value) -> Result<(Value, bool), AppError> {
-        let track = track_from_local(raw_track)?;
-        let id = track.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let mut state = self.load_state(account_id);
-        let mut active = false;
-        if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
-            if let Some(index) = disliked.iter().position(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
-                disliked.remove(index);
-            } else {
-                let mut item = track;
-                item.set("addedAt", s(now_iso()));
-                disliked.insert(0, item);
-                active = true;
-            }
-        }
-        if active {
+        let was_liked = has_track(&state, "liked", &id);
+        let active = desired.unwrap_or(!was_liked);
+        let changed = active != was_liked;
+        if changed {
             if let Some(liked) = state.get_mut("liked").and_then(|v| v.as_arr_mut()) {
-                liked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                if active {
+                    let mut item = track;
+                    item.set("addedAt", s(now_iso()));
+                    liked.insert(0, item);
+                } else {
+                    liked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                }
+            }
+            if active {
+                if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
+                    disliked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                }
             }
         }
+        stamp_clock(&mut state, &key, client_time);
         sync_disliked_playlist(&mut state);
         self.save_state(account_id, &state)?;
         Ok((state, active))
     }
 
-    pub fn toggle_album(&mut self, account_id: &str, raw_album: &Value) -> Result<(Value, bool), AppError> {
+    pub fn toggle_dislike(&mut self, account_id: &str, raw_track: &Value, desired: Option<bool>, client_time: Option<f64>) -> Result<(Value, bool), AppError> {
+        let track = track_from_local(raw_track)?;
+        let id = track.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut state = self.load_state(account_id);
+        let key = format!("track:{}", id);
+        if is_stale(&state, &key, client_time) {
+            let active = has_track(&state, "disliked", &id);
+            return Ok((state, active));
+        }
+        let was_disliked = has_track(&state, "disliked", &id);
+        let active = desired.unwrap_or(!was_disliked);
+        let changed = active != was_disliked;
+        if changed {
+            if let Some(disliked) = state.get_mut("disliked").and_then(|v| v.as_arr_mut()) {
+                if active {
+                    let mut item = track;
+                    item.set("addedAt", s(now_iso()));
+                    disliked.insert(0, item);
+                } else {
+                    disliked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                }
+            }
+            if active {
+                if let Some(liked) = state.get_mut("liked").and_then(|v| v.as_arr_mut()) {
+                    liked.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
+                }
+            }
+        }
+        stamp_clock(&mut state, &key, client_time);
+        sync_disliked_playlist(&mut state);
+        self.save_state(account_id, &state)?;
+        Ok((state, active))
+    }
+
+    pub fn toggle_album(&mut self, account_id: &str, raw_album: &Value, desired: Option<bool>, client_time: Option<f64>) -> Result<(Value, bool), AppError> {
         if raw_album.as_obj().is_none() {
             return Err(AppError::bad_request("album must be an object"));
         }
@@ -674,20 +739,27 @@ impl Backend {
             ("trackCount", n(raw_album.get("trackCount").and_then(|v| v.as_i64_loose()).unwrap_or(0).max(0) as f64)),
         ]);
         let mut state = self.load_state(account_id);
-        let mut active = false;
-        if let Some(saved) = state.get_mut("savedAlbums").and_then(|v| v.as_arr_mut()) {
-            if let Some(index) = saved.iter().position(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(album_id.as_str())) {
-                saved.remove(index);
-            } else {
-                saved.insert(0, item);
-                active = true;
+        let key = format!("album:{}", album_id);
+        let was_saved = state.get("savedAlbums").and_then(|v| v.as_arr()).map(|saved| saved.iter().any(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(album_id.as_str()))).unwrap_or(false);
+        if is_stale(&state, &key, client_time) {
+            return Ok((state, was_saved));
+        }
+        let active = desired.unwrap_or(!was_saved);
+        if active != was_saved {
+            if let Some(saved) = state.get_mut("savedAlbums").and_then(|v| v.as_arr_mut()) {
+                if active {
+                    saved.insert(0, item);
+                } else {
+                    saved.retain(|entry| entry.get("id").and_then(|v| v.as_str()) != Some(album_id.as_str()));
+                }
             }
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok((state, active))
     }
 
-    pub fn toggle_artist(&mut self, account_id: &str, raw_artist: &Value) -> Result<(Value, bool), AppError> {
+    pub fn toggle_artist(&mut self, account_id: &str, raw_artist: &Value, desired: Option<bool>, client_time: Option<f64>) -> Result<(Value, bool), AppError> {
         if raw_artist.as_obj().is_none() {
             return Err(AppError::bad_request("artist must be an object"));
         }
@@ -709,15 +781,22 @@ impl Backend {
             ("thumbnailUrl", s(thumb)),
         ]);
         let mut state = self.load_state(account_id);
-        let mut active = false;
-        if let Some(saved) = state.get_mut("savedArtists").and_then(|v| v.as_arr_mut()) {
-            if let Some(index) = saved.iter().position(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(artist_id.as_str())) {
-                saved.remove(index);
-            } else {
-                saved.insert(0, item);
-                active = true;
+        let key = format!("artist:{}", artist_id);
+        let was_saved = state.get("savedArtists").and_then(|v| v.as_arr()).map(|saved| saved.iter().any(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(artist_id.as_str()))).unwrap_or(false);
+        if is_stale(&state, &key, client_time) {
+            return Ok((state, was_saved));
+        }
+        let active = desired.unwrap_or(!was_saved);
+        if active != was_saved {
+            if let Some(saved) = state.get_mut("savedArtists").and_then(|v| v.as_arr_mut()) {
+                if active {
+                    saved.insert(0, item);
+                } else {
+                    saved.retain(|entry| entry.get("id").and_then(|v| v.as_str()) != Some(artist_id.as_str()));
+                }
             }
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok((state, active))
     }
@@ -780,11 +859,31 @@ impl Backend {
         state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().position(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id)))
     }
 
-    pub fn create_playlist(&mut self, account_id: &str, name: &str, description: &str, raw_track: Option<&Value>) -> Result<Value, AppError> {
+    pub fn create_playlist(&mut self, account_id: &str, name: &str, description: &str, raw_track: Option<&Value>, client_id: Option<&str>, client_time: Option<f64>) -> Result<Value, AppError> {
         let clean_name = clean_playlist_name(name)?;
         let clean_description = description.trim().chars().take(1000).collect::<String>();
+        let playlist_id = match client_id {
+            Some(raw) if !raw.trim().is_empty() => {
+                let clean = valid_id(raw, "playlist id")?;
+                if !clean.starts_with("local-") || clean.len() > 64 {
+                    return Err(AppError::bad_request("invalid playlist id"));
+                }
+                clean
+            }
+            _ => format!("local-{}", &hex_encode(&random_bytes(6))[..12]),
+        };
+        let key = format!("playlist:{}", playlist_id);
+        let mut state = self.load_state(account_id);
+        if is_stale(&state, &key, client_time) {
+            let existing = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id.as_str()))).cloned().unwrap_or(Value::Null);
+            return Ok(existing);
+        }
+        if let Some(existing) = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id.as_str()))).cloned() {
+            stamp_clock(&mut state, &key, client_time);
+            self.save_state(account_id, &state)?;
+            return Ok(existing);
+        }
         let stamp = now_iso();
-        let playlist_id = format!("local-{}", &hex_encode(&random_bytes(6))[..12]);
         let mut playlist = obj(vec![
             ("type", s("playlist")),
             ("id", s(playlist_id)),
@@ -808,19 +907,24 @@ impl Backend {
                 Self::refresh_playlist(&mut playlist);
             }
         }
-        let mut state = self.load_state(account_id);
         if let Some(playlists) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             playlists.insert(0, playlist.clone());
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok(playlist)
     }
 
-    pub fn update_playlist(&mut self, account_id: &str, playlist_id: &str, name: Option<&str>, description: Option<&str>) -> Result<Value, AppError> {
+    pub fn update_playlist(&mut self, account_id: &str, playlist_id: &str, name: Option<&str>, description: Option<&str>, client_time: Option<f64>) -> Result<Value, AppError> {
         if playlist_id == DISLIKED_PLAYLIST_ID {
             return Err(AppError::bad_request("Disliked Songs is managed by the dislike button"));
         }
         let mut state = self.load_state(account_id);
+        let key = format!("playlist:{}", playlist_id);
+        let existing = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id))).cloned();
+        if is_stale(&state, &key, client_time) {
+            return Ok(existing.unwrap_or(Value::Null));
+        }
         let index = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(index)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;
         if let Some(value) = name {
@@ -835,29 +939,44 @@ impl Backend {
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             items[index] = playlist.clone();
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok(playlist)
     }
 
-    pub fn delete_playlist(&mut self, account_id: &str, playlist_id: &str) -> Result<(), AppError> {
+    pub fn delete_playlist(&mut self, account_id: &str, playlist_id: &str, client_time: Option<f64>) -> Result<(), AppError> {
         if playlist_id == DISLIKED_PLAYLIST_ID {
             return Err(AppError::bad_request("Disliked Songs can not be deleted"));
         }
         let mut state = self.load_state(account_id);
-        let index = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
+        let key = format!("playlist:{}", playlist_id);
+        if is_stale(&state, &key, client_time) {
+            return Ok(());
+        }
+        let index = match Self::playlist_index(&state, playlist_id) {
+            Some(index) => index,
+            None if client_time.is_some() => return Ok(()),
+            None => return Err(AppError::not_found("playlist not found")),
+        };
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             items.remove(index);
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)
     }
 
-    pub fn add_to_playlist(&mut self, account_id: &str, playlist_id: &str, raw_track: &Value, position: Option<i64>) -> Result<Value, AppError> {
+    pub fn add_to_playlist(&mut self, account_id: &str, playlist_id: &str, raw_track: &Value, position: Option<i64>, client_time: Option<f64>) -> Result<Value, AppError> {
         if playlist_id == DISLIKED_PLAYLIST_ID {
             return Err(AppError::bad_request("Use Dislike song to add songs to Disliked Songs"));
         }
         let mut track = track_from_local(raw_track)?;
         track.set("addedAt", s(now_iso()));
         let mut state = self.load_state(account_id);
+        let key = format!("playlist:{}", playlist_id);
+        let existing = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id))).cloned();
+        if is_stale(&state, &key, client_time) {
+            return Ok(existing.unwrap_or(Value::Null));
+        }
         let index = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(index)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut tracks = playlist.get("tracks").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
@@ -873,12 +992,18 @@ impl Backend {
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             items[index] = playlist.clone();
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok(playlist)
     }
 
-    pub fn remove_from_playlist(&mut self, account_id: &str, playlist_id: &str, video_id: &str, index: Option<i64>) -> Result<Value, AppError> {
+    pub fn remove_from_playlist(&mut self, account_id: &str, playlist_id: &str, video_id: &str, index: Option<i64>, client_time: Option<f64>) -> Result<Value, AppError> {
         let mut state = self.load_state(account_id);
+        let key = format!("playlist:{}", playlist_id);
+        let existing = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id))).cloned();
+        if is_stale(&state, &key, client_time) {
+            return Ok(existing.unwrap_or(Value::Null));
+        }
         if playlist_id == DISLIKED_PLAYLIST_ID {
             let mut disliked = state.get("disliked").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
             let mut removed = false;
@@ -902,6 +1027,7 @@ impl Backend {
             }
             state.set("disliked", arr(disliked));
             sync_disliked_playlist(&mut state);
+            stamp_clock(&mut state, &key, client_time);
             self.save_state(account_id, &state)?;
             let playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(DISLIKED_PLAYLIST_ID))).cloned().unwrap_or(Value::Null);
             return Ok(playlist);
@@ -933,15 +1059,21 @@ impl Backend {
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             items[playlist_pos] = playlist.clone();
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok(playlist)
     }
 
-    pub fn reorder_playlist(&mut self, account_id: &str, playlist_id: &str, from_pos: i64, to_pos: i64) -> Result<Value, AppError> {
+    pub fn reorder_playlist(&mut self, account_id: &str, playlist_id: &str, from_pos: i64, to_pos: i64, client_time: Option<f64>) -> Result<Value, AppError> {
         if playlist_id == DISLIKED_PLAYLIST_ID {
             return Err(AppError::bad_request("Disliked Songs can not be reordered"));
         }
         let mut state = self.load_state(account_id);
+        let key = format!("playlist:{}", playlist_id);
+        let existing = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.iter().find(|item| item.get("id").and_then(|v| v.as_str()) == Some(playlist_id))).cloned();
+        if is_stale(&state, &key, client_time) {
+            return Ok(existing.unwrap_or(Value::Null));
+        }
         let playlist_pos = Self::playlist_index(&state, playlist_id).ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut playlist = state.get("playlists").and_then(|v| v.as_arr()).and_then(|items| items.get(playlist_pos)).cloned().ok_or_else(|| AppError::not_found("playlist not found"))?;
         let mut tracks = playlist.get("tracks").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
@@ -955,6 +1087,7 @@ impl Backend {
         if let Some(items) = state.get_mut("playlists").and_then(|v| v.as_arr_mut()) {
             items[playlist_pos] = playlist.clone();
         }
+        stamp_clock(&mut state, &key, client_time);
         self.save_state(account_id, &state)?;
         Ok(playlist)
     }
@@ -969,6 +1102,11 @@ impl Backend {
         }
         let mut state = self.load_state(account_id);
         let mut player = state.get("player").cloned().unwrap_or_else(default_player);
+        let client_time = raw.get("client_time").or_else(|| raw.get("updated_at")).and_then(|value| value.as_f64_loose()).filter(|value| value.is_finite() && *value > 0.0);
+        let key = "player";
+        if is_stale(&state, key, client_time) {
+            return Ok(player);
+        }
         if let Some(raw_tracks) = raw.get("tracks").and_then(|v| v.as_arr()) {
             let mut cleaned = Vec::new();
             for item in raw_tracks.iter().take(500) {
@@ -1006,6 +1144,7 @@ impl Backend {
         if let Some(volume) = raw.get("volume").and_then(|v| v.as_f64_loose()) {
             player.set("volume", n(volume.max(0.0).min(1.0)));
         }
+        stamp_clock(&mut state, key, client_time);
         state.set("player", player.clone());
         self.save_state(account_id, &state)?;
         Ok(player)

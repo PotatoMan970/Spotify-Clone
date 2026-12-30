@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::catalogue::Catalogue;
 use crate::error::AppError;
@@ -18,7 +18,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const COOKIE_NAME: &str = "musify_session";
 const SESSION_TTL_SECONDS: i64 = 90 * 24 * 3600;
 // Bump this on every server change, and keep the client fallback in sync.
-pub const VERSION: &str = "1.0.8";
+pub const VERSION: &str = "1.0.9";
 
 pub struct AppState {
     pub backend: Mutex<Backend>,
@@ -66,6 +66,7 @@ struct SharedReport {
     shuffle: Option<bool>,
     repeat: Option<String>,
     source: Option<Value>,
+    client_time: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -84,6 +85,7 @@ struct SharedPlayerState {
     shuffle: Option<bool>,
     repeat: Option<String>,
     source: Option<Value>,
+    updated_at: f64,
 }
 
 impl SharedPlayerState {
@@ -225,6 +227,12 @@ impl RemoteHub {
         }
         let is_output = account.outputs.contains(&device_id);
         if is_output && report.ready {
+            let incoming_time = report.client_time.unwrap_or_else(now_ms);
+            if let Some(previous) = account.state.as_ref() {
+                if incoming_time < previous.updated_at {
+                    return;
+                }
+            }
             let track = report.track.filter(|value| {
                 value.as_obj().and_then(|map| map.get("id")).and_then(|id| id.as_str()).map(|id| !id.is_empty()).unwrap_or(false)
             }).unwrap_or(Value::Null);
@@ -243,6 +251,7 @@ impl RemoteHub {
                 shuffle: report.shuffle,
                 repeat: report.repeat,
                 source: report.source,
+                updated_at: incoming_time,
             };
             if let Some(previous) = account.state.as_ref() {
                 if shared.queue.is_none() { shared.queue = previous.queue.clone(); }
@@ -1191,6 +1200,18 @@ fn clean_text(value: &Value, key: &str, max_len: usize) -> String {
     text.chars().take(max_len).collect()
 }
 
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as f64).unwrap_or(0.0)
+}
+
+fn request_client_time(value: &Value) -> Option<f64> {
+    value.get("client_time").or_else(|| value.get("updated_at")).and_then(|item| item.as_f64_loose()).filter(|item| item.is_finite() && *item > 0.0)
+}
+
+fn request_bool(value: &Value, key: &str) -> Option<bool> {
+    value.get(key).and_then(|item| item.as_bool())
+}
+
 fn handle_remote(state: &AppState, req: &Request) -> Result<Response, AppError> {
     let method = req.method.as_str();
     let parts = &req.parts;
@@ -1226,6 +1247,7 @@ fn handle_remote(state: &AppState, req: &Request) -> Result<Response, AppError> 
                 shuffle: body.get("shuffle").and_then(|value| value.as_bool()),
                 repeat: body.get("repeat").and_then(|value| value.as_str()).map(|value| value.to_string()),
                 source: body.get("source").filter(|value| value.as_obj().is_some()).cloned(),
+                client_time: request_client_time(&body),
             };
             state.remote.update_state(&token, &account_id, next, Some(report));
             return Ok(Response::json(200, &obj(vec![("ok", b(true))])));
@@ -1484,22 +1506,22 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
         match action {
             "like" => {
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
-                let (library, liked) = backend.toggle_like(&account_id, track)?;
+                let (library, liked) = backend.toggle_like(&account_id, track, request_bool(&body, "liked"), request_client_time(&body))?;
                 return Ok(Response::json(200, &obj(vec![("library", library), ("liked", b(liked))])));
             }
             "dislike" => {
                 let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
-                let (library, disliked) = backend.toggle_dislike(&account_id, track)?;
+                let (library, disliked) = backend.toggle_dislike(&account_id, track, request_bool(&body, "disliked"), request_client_time(&body))?;
                 return Ok(Response::json(200, &obj(vec![("library", library), ("disliked", b(disliked))])));
             }
             "albums" => {
                 let album = body.get("album").ok_or_else(|| AppError::bad_request("album must be an object"))?;
-                let (library, saved) = backend.toggle_album(&account_id, album)?;
+                let (library, saved) = backend.toggle_album(&account_id, album, request_bool(&body, "saved"), request_client_time(&body))?;
                 return Ok(Response::json(200, &obj(vec![("library", library), ("saved", b(saved))])));
             }
             "artists" => {
                 let artist = body.get("artist").ok_or_else(|| AppError::bad_request("artist must be an object"))?;
-                let (library, saved) = backend.toggle_artist(&account_id, artist)?;
+                let (library, saved) = backend.toggle_artist(&account_id, artist, request_bool(&body, "saved"), request_client_time(&body))?;
                 return Ok(Response::json(200, &obj(vec![("library", library), ("saved", b(saved))])));
             }
             "recent" => {
@@ -1516,7 +1538,8 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                 let name = text_field(&body, "name");
                 let description = text_field(&body, "description");
                 let track = body.get("track").filter(|value| !value.is_null());
-                let playlist = backend.create_playlist(&account_id, &name, &description, track)?;
+                let client_id = body.get("id").and_then(|value| value.as_str());
+                let playlist = backend.create_playlist(&account_id, &name, &description, track, client_id, request_client_time(&body))?;
                 let library = backend.library_snapshot(&account_id);
                 return Ok(Response::json(201, &obj(vec![("playlist", playlist), ("library", library)])));
             }
@@ -1529,12 +1552,13 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
             let body = body_object(req)?;
             let name = body.get("name").and_then(|value| value.as_str());
             let description = body.get("description").and_then(|value| value.as_str());
-            let playlist = backend.update_playlist(&account_id, &playlist_id, name, description)?;
+            let playlist = backend.update_playlist(&account_id, &playlist_id, name, description, request_client_time(&body))?;
             let library = backend.library_snapshot(&account_id);
             return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
         }
         if parts.len() == 4 && method == "DELETE" {
-            backend.delete_playlist(&account_id, &playlist_id)?;
+            let body = body_object(req)?;
+            backend.delete_playlist(&account_id, &playlist_id, request_client_time(&body))?;
             let library = backend.library_snapshot(&account_id);
             return Ok(Response::json(200, &obj(vec![("library", library)])));
         }
@@ -1545,7 +1569,7 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                 "tracks" => {
                     let track = body.get("track").ok_or_else(|| AppError::bad_request("track must be an object"))?;
                     let position = body.get("position").and_then(|value| value.as_i64_loose());
-                    let playlist = backend.add_to_playlist(&account_id, &playlist_id, track, position)?;
+                    let playlist = backend.add_to_playlist(&account_id, &playlist_id, track, position, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }
@@ -1558,14 +1582,14 @@ fn handle_library(state: &AppState, req: &Request) -> Result<Response, AppError>
                         }
                     };
                     let index = body.get("index").and_then(|value| value.as_i64_loose());
-                    let playlist = backend.remove_from_playlist(&account_id, &playlist_id, &video_id, index)?;
+                    let playlist = backend.remove_from_playlist(&account_id, &playlist_id, &video_id, index, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }
                 "reorder" => {
                     let from = body.get("from").and_then(|value| value.as_i64_loose()).ok_or_else(|| AppError::bad_request("from is required"))?;
                     let to = body.get("to").and_then(|value| value.as_i64_loose()).ok_or_else(|| AppError::bad_request("to is required"))?;
-                    let playlist = backend.reorder_playlist(&account_id, &playlist_id, from, to)?;
+                    let playlist = backend.reorder_playlist(&account_id, &playlist_id, from, to, request_client_time(&body))?;
                     let library = backend.library_snapshot(&account_id);
                     return Ok(Response::json(200, &obj(vec![("playlist", playlist), ("library", library)])));
                 }

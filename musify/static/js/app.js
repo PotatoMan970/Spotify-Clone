@@ -7,7 +7,7 @@ import {
   onLibraryChange, refreshAccountUI, openConfirm, showAuthGate, hideAuthGate,
   rememberItem, artContents, subtitleFor, typeLabel, hrefFor, navigate, saveRecentSearch,
   emptyStateHTML, refreshLikeUI, contexts, entityCache, detailCache, trackCache,
-  renderSidebar, saveLibrarySort,
+  renderSidebar, saveLibrarySort, resumeLibraryOps,
 } from './core.js';
 import {
   restorePlayer, persistStateNow, togglePlay, nextTrack, prevTrack, toggleShuffle, cycleRepeat, seekTo, seekBy, startRemoteBridge, openDevices, toggleOutputDevice,
@@ -390,7 +390,8 @@ async function startSignedIn(account) {
   state.ready = true;
   state.offlinePlayerDirty = false;
   setOfflineUI(false);
-  await saveOfflineSnapshot({ account, library, player: capturePlayerSnapshot(), home: state.home });
+  resumeLibraryOps();
+  await saveOfflineSnapshot({ account, library: state.library, player: capturePlayerSnapshot(), home: state.home });
   startRemoteBridge();
   await restoreSavedJam();
   await renderRoute();
@@ -437,6 +438,7 @@ async function reconnectAndSync(account) {
     setLibrary(library, { notify: false });
     state.ready = true;
     setOfflineUI(false);
+    resumeLibraryOps();
     if (state.player.playing) {
       // Live local playback is the newest state; send it to the server.
       state.offlinePlayerDirty = true;

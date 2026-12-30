@@ -2,7 +2,7 @@
 // lyrics, radio and the music-video switch. Mirrors musify/player.py.
 
 import {
-  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI, isDisliked, isDislikedPlaylistSource,
+  $, $$, els, state, icon, setUse, esc, fmtTime, plural, currentTrack, rememberTrack, refreshLikeUI, isDisliked, isDislikedPlaylistSource, nextClientTime,
   accountHeaders, apiFetch, jamApiFetch, toast, navigate, typeLabel, artContents, openModal, cleanTitle,
 } from './core.js';
 import {
@@ -339,7 +339,7 @@ function snapshot() {
   const position = cur ? (p.loadedId === cur.id ? (audio.currentTime || p.currentTime || 0) : (p.currentTime || 0)) : 0;
   return {
     tracks: p.queue, index: p.index, order: p.order, shuffle: p.shuffle, repeat: p.repeat,
-    source: p.source, position, volume: p.volume,
+    source: p.source, position, volume: p.volume, client_time: nextClientTime(),
   };
 }
 
@@ -1988,6 +1988,7 @@ function remoteSnapshot(extra = {}) {
     device_id: dev.id,
     device_name: dev.name,
     ready: !!state.devices.sharedReady,
+    updated_at: nextClientTime(),
     track: trimmedSharedTrack(cur),
     ...extra,
   };

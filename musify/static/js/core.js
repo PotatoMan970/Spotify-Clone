@@ -26,7 +26,7 @@ export const state = {
   ready: false,
   offline: false,
   offlinePlayerDirty: false,
-  version: '1.0.8',
+  version: '1.0.9',
   account: null,
   accounts: [],
   library: null,
@@ -453,6 +453,297 @@ export function setLibrary(library, { notify = true } = {}) {
   refreshLikeUI();
   refreshSaveUI();
   if (notify && libraryChangeHandler) libraryChangeHandler(library);
+}
+
+// ── Device-first library sync ───────────────────────────────────────────────
+// The device updates its own library first, then sends the change. Each change
+// carries a device time. The server keeps the newest change for each item, and
+// old or repeated changes are ignored. Pending changes stay on the device and
+// retry until the server accepts them.
+let clientClock = 0;
+export function nextClientTime() {
+  clientClock = Math.max(Date.now(), clientClock + 1);
+  return clientClock;
+}
+
+function nowIso() { return new Date().toISOString(); }
+
+function refreshLocalPlaylist(playlist) {
+  const tracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
+  const first = tracks[0];
+  const thumb = (first && (first.thumbnail || first.thumbnailUrl)) || '';
+  playlist.trackCount = tracks.length;
+  playlist.thumbnail = thumb;
+  playlist.thumbnailUrl = thumb;
+  playlist.updatedAt = nowIso();
+}
+
+function syncLocalDislikedPlaylist(library) {
+  const disliked = Array.isArray(library.disliked) ? library.disliked.slice() : [];
+  const first = disliked[0];
+  const stamp = (first && first.addedAt) || '';
+  const thumb = (first && (first.thumbnail || first.thumbnailUrl)) || '';
+  if (!Array.isArray(library.playlists)) library.playlists = [];
+  const existing = library.playlists.find((item) => item && item.id === 'disliked-songs');
+  if (!existing) {
+    library.playlists.unshift({
+      type: 'playlist', id: 'disliked-songs', title: 'Disliked Songs', name: 'Disliked Songs',
+      description: 'Songs you disliked. Musify skips them in queues and radio.', author: 'You',
+      thumbnail: thumb, thumbnailUrl: thumb, trackCount: disliked.length, tracks: disliked,
+      createdAt: stamp || nowIso(), updatedAt: stamp || nowIso(), local: true, special: 'disliked',
+    });
+    return;
+  }
+  existing.type = 'playlist';
+  existing.title = 'Disliked Songs';
+  existing.name = 'Disliked Songs';
+  existing.description = 'Songs you disliked. Musify skips them in queues and radio.';
+  existing.author = 'You';
+  existing.local = true;
+  existing.special = 'disliked';
+  existing.tracks = disliked;
+  existing.trackCount = disliked.length;
+  existing.thumbnail = thumb;
+  existing.thumbnailUrl = thumb;
+  if (stamp) existing.updatedAt = stamp;
+}
+
+export function applyLibraryChange(library, change) {
+  const lib = JSON.parse(JSON.stringify(library || {}));
+  for (const key of ['liked', 'disliked', 'playlists', 'savedAlbums', 'savedArtists', 'recent', 'recentSearches']) {
+    if (!Array.isArray(lib[key])) lib[key] = [];
+  }
+  if (!change || !change.kind) return lib;
+  if (change.kind === 'like' || change.kind === 'dislike') {
+    const bucket = change.kind === 'like' ? 'liked' : 'disliked';
+    const other = change.kind === 'like' ? 'disliked' : 'liked';
+    const track = change.track;
+    if (!track || !track.id) return lib;
+    const active = !!change.active;
+    lib[bucket] = lib[bucket].filter((item) => item && item.id !== track.id);
+    if (active) {
+      lib[bucket].unshift({ ...track, addedAt: nowIso() });
+      lib[other] = lib[other].filter((item) => item && item.id !== track.id);
+    }
+    if (change.kind === 'dislike' || active) syncLocalDislikedPlaylist(lib);
+    return lib;
+  }
+  if (change.kind === 'album' || change.kind === 'artist') {
+    const bucket = change.kind === 'album' ? 'savedAlbums' : 'savedArtists';
+    const item = change.kind === 'album' ? change.album : change.artist;
+    if (!item || !item.id) return lib;
+    const active = !!change.active;
+    lib[bucket] = lib[bucket].filter((entry) => entry && entry.id !== item.id);
+    if (active) {
+      const thumb = item.thumbnail || item.thumbnailUrl || '';
+      const title = item.title || item.name || (change.kind === 'album' ? 'Album' : 'Artist');
+      const entry = change.kind === 'album'
+        ? {
+          type: 'album', id: item.id, title, artist: item.artist || '',
+          artists: Array.isArray(item.artists) ? item.artists : [], thumbnail: thumb, thumbnailUrl: thumb,
+          year: item.year || '', trackCount: Number(item.trackCount) || 0,
+        }
+        : { type: 'artist', id: item.id, title, name: title, thumbnail: thumb, thumbnailUrl: thumb };
+      lib[bucket].unshift(entry);
+    }
+    return lib;
+  }
+  if (change.kind === 'playlist-create') {
+    const source = change.playlist || {};
+    if (!source.id || lib.playlists.some((entry) => entry && entry.id === source.id)) return lib;
+    const stamp = nowIso();
+    const track = change.track && change.track.id ? { ...change.track, addedAt: stamp } : null;
+    const tracks = track ? [track] : [];
+    const thumb = track ? (track.thumbnail || track.thumbnailUrl || '') : '';
+    const name = source.title || source.name || 'Playlist';
+    lib.playlists.unshift({
+      type: 'playlist', id: source.id, title: name, name,
+      description: String(source.description || '').trim().slice(0, 300), author: 'You',
+      thumbnail: thumb, thumbnailUrl: thumb, trackCount: tracks.length, tracks,
+      createdAt: stamp, updatedAt: stamp, local: true,
+    });
+    return lib;
+  }
+  if (change.kind === 'playlist-update') {
+    const playlist = lib.playlists.find((entry) => entry && entry.id === change.playlistId);
+    if (!playlist) return lib;
+    if (typeof change.name === 'string' && change.name.trim()) {
+      const name = change.name.trim().slice(0, 120);
+      playlist.title = name;
+      playlist.name = name;
+    }
+    if (typeof change.description === 'string') playlist.description = change.description.trim().slice(0, 300);
+    playlist.updatedAt = nowIso();
+    return lib;
+  }
+  if (change.kind === 'playlist-delete') {
+    lib.playlists = lib.playlists.filter((entry) => entry && entry.id !== change.playlistId);
+    return lib;
+  }
+  if (change.kind === 'playlist-add-track') {
+    const playlist = lib.playlists.find((entry) => entry && entry.id === change.playlistId);
+    const track = change.track;
+    if (!playlist || !track || !track.id) return lib;
+    const tracks = Array.isArray(playlist.tracks) ? playlist.tracks.slice() : [];
+    const at = Number.isInteger(change.position) ? Math.max(0, Math.min(tracks.length, change.position)) : tracks.length;
+    tracks.splice(at, 0, { ...track, addedAt: nowIso() });
+    playlist.tracks = tracks;
+    refreshLocalPlaylist(playlist);
+    return lib;
+  }
+  if (change.kind === 'playlist-remove-track') {
+    const playlist = lib.playlists.find((entry) => entry && entry.id === change.playlistId);
+    if (!playlist || !Array.isArray(playlist.tracks)) return lib;
+    let tracks = playlist.tracks.slice();
+    let at = Number.isInteger(change.index) ? change.index : -1;
+    const id = change.videoId || (change.track && change.track.id) || '';
+    if (at < 0 || at >= tracks.length || (id && tracks[at] && tracks[at].id !== id)) {
+      at = tracks.findIndex((track) => track && track.id === id);
+    }
+    if (at >= 0) tracks.splice(at, 1);
+    playlist.tracks = tracks;
+    refreshLocalPlaylist(playlist);
+    return lib;
+  }
+  if (change.kind === 'playlist-reorder') {
+    const playlist = lib.playlists.find((entry) => entry && entry.id === change.playlistId);
+    if (!playlist || !Array.isArray(playlist.tracks)) return lib;
+    const tracks = playlist.tracks.slice();
+    if (change.from < 0 || change.to < 0 || change.from >= tracks.length || change.to >= tracks.length) return lib;
+    const [moved] = tracks.splice(change.from, 1);
+    tracks.splice(change.to, 0, moved);
+    playlist.tracks = tracks;
+    refreshLocalPlaylist(playlist);
+    return lib;
+  }
+  return lib;
+}
+
+function libraryOpRequest(change, time) {
+  const playlistId = change.playlistId || (change.playlist && change.playlist.id) || '';
+  if (change.kind === 'like') return { path: '/api/library/like', method: 'POST', body: { track: change.track, liked: !!change.active, client_time: time } };
+  if (change.kind === 'dislike') return { path: '/api/library/dislike', method: 'POST', body: { track: change.track, disliked: !!change.active, client_time: time } };
+  if (change.kind === 'album') return { path: '/api/library/albums', method: 'POST', body: { album: change.album, saved: !!change.active, client_time: time } };
+  if (change.kind === 'artist') return { path: '/api/library/artists', method: 'POST', body: { artist: change.artist, saved: !!change.active, client_time: time } };
+  if (change.kind === 'playlist-create') {
+    const body = {
+      id: playlistId, name: change.playlist.title || change.playlist.name || 'Playlist',
+      description: change.playlist.description || '', client_time: time,
+    };
+    if (change.track && change.track.id) body.track = change.track;
+    return { path: '/api/library/playlists', method: 'POST', body };
+  }
+  if (change.kind === 'playlist-update') return { path: `/api/library/playlists/${encodeURIComponent(playlistId)}`, method: 'PUT', body: { name: change.name, description: change.description, client_time: time } };
+  if (change.kind === 'playlist-delete') return { path: `/api/library/playlists/${encodeURIComponent(playlistId)}`, method: 'DELETE', body: { client_time: time } };
+  if (change.kind === 'playlist-add-track') return { path: `/api/library/playlists/${encodeURIComponent(playlistId)}/tracks`, method: 'POST', body: { track: change.track, position: change.position, client_time: time } };
+  if (change.kind === 'playlist-remove-track') return { path: `/api/library/playlists/${encodeURIComponent(playlistId)}/remove`, method: 'POST', body: { video_id: change.videoId || (change.track && change.track.id) || '', index: change.index, client_time: time } };
+  if (change.kind === 'playlist-reorder') return { path: `/api/library/playlists/${encodeURIComponent(playlistId)}/reorder`, method: 'POST', body: { from: change.from, to: change.to, client_time: time } };
+  return null;
+}
+
+function pendingOpsKey() {
+  return state.account && state.account.id ? `musify.pending.${state.account.id}` : '';
+}
+
+function loadPendingOps() {
+  const key = pendingOpsKey();
+  if (!key) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(raw) ? raw.filter((op) => op && op.change && Number.isFinite(op.time)) : [];
+  } catch { return []; }
+}
+
+function savePendingOps(ops) {
+  const key = pendingOpsKey();
+  if (!key) return;
+  try {
+    if (ops.length) localStorage.setItem(key, JSON.stringify(ops));
+    else localStorage.removeItem(key);
+  } catch { /* private browsing */ }
+}
+
+let libraryFlushing = false;
+let libraryFlushTimer = null;
+function scheduleLibraryFlush(delay = 0) {
+  if (libraryFlushTimer) return;
+  libraryFlushTimer = setTimeout(() => {
+    libraryFlushTimer = null;
+    flushLibraryOps();
+  }, delay);
+}
+
+async function flushLibraryOps() {
+  if (libraryFlushing || !state.account || !state.ready) return;
+  libraryFlushing = true;
+  let lastLibrary = null;
+  try {
+    while (true) {
+      const ops = loadPendingOps();
+      if (!ops.length) break;
+      const op = ops[0];
+      const request = libraryOpRequest(op.change, op.time);
+      if (!request) {
+        ops.shift();
+        savePendingOps(ops);
+        continue;
+      }
+      try {
+        const data = await apiFetch(request.path, { method: request.method, body: request.body });
+        const current = loadPendingOps();
+        const at = current.findIndex((item) => item.time === op.time);
+        if (at >= 0) current.splice(at, 1);
+        savePendingOps(current);
+        if (data && data.library) lastLibrary = data.library;
+        if (!current.length && lastLibrary) {
+          setLibrary(lastLibrary);
+          lastLibrary = null;
+        }
+      } catch (error) {
+        const message = (error && error.message) || '';
+        if ((typeof navigator !== 'undefined' && navigator.onLine === false) || /Could not reach/.test(message)) {
+          scheduleLibraryFlush(3000);
+          break;
+        }
+        // The server refused this change. Drop it and use the server state.
+        const current = loadPendingOps();
+        const at = current.findIndex((item) => item.time === op.time);
+        if (at >= 0) {
+          current.splice(at, 1);
+          savePendingOps(current);
+        }
+        lastLibrary = null;
+        try {
+          const fresh = await apiFetch('/api/library');
+          if (!loadPendingOps().length) setLibrary(fresh);
+        } catch { scheduleLibraryFlush(3000); break; }
+        toast(message || 'A library change could not be saved.', 'error');
+      }
+    }
+  } finally {
+    libraryFlushing = false;
+  }
+}
+
+export function enqueueLibraryChange(change) {
+  if (!state.library || !change) return;
+  const time = nextClientTime();
+  const ops = loadPendingOps();
+  ops.push({ change, time });
+  savePendingOps(ops);
+  setLibrary(applyLibraryChange(state.library, change));
+  scheduleLibraryFlush();
+}
+
+// Apply saved device changes after the server library loads, then send them.
+export function resumeLibraryOps() {
+  if (!state.library) return;
+  const ops = loadPendingOps();
+  if (!ops.length) return;
+  let lib = state.library;
+  for (const op of ops) lib = applyLibraryChange(lib, op.change);
+  setLibrary(lib);
+  scheduleLibraryFlush();
 }
 
 export function refreshLikeUI() {
